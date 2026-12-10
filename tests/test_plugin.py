@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import binaryninja as bn
+import pytest
+
+from net_order import bn_adapter as adapter
+from net_order import plugin
+from net_order.core import KIND_ORDER, Kind, MarkSet, Target
+from net_order.core.config import KEY_BUILTIN_RULES
+from netviews import const, field, socket_view, var
+
+
+@pytest.fixture
+def env(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin._register_settings()
+    bv, func, t = socket_view()
+    return bv, func, t
+
+
+def statement_with_port(func, t, value=0xBB01, address=0x401010):
+    h = func.hlil
+    c = const(h, value, 2, address)
+    dest = field(h, var(h, "addr", t.sockaddr_in), 2, 1, t.in_port_t, size=2)
+    return bn.HighLevelILAssign(h, dest, c, address=address)
+
+
+def stored(bv):
+    return adapter.load_marks(bv)
+
+
+def logged(level):
+    return [text for lvl, text, _ in bn.LOG if lvl == level]
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def test_choice_labels_are_latin1_and_bounded():
+    assert plugin._choice_label("field sockaddr_in.sin_port") == "field sockaddr_in.sin_port"
+    assert plugin._choice_label("type 中文_t") == "type ??_t"
+    long = plugin._choice_label("x" * 500)
+    assert len(long) == 120 and long.endswith("...")
+
+
+def test_index_validation():
+    assert plugin._index(1, 2) == 1
+    for bad in (-1, 2, True, None, "1"):
+        with pytest.raises(plugin.ParseError):
+            plugin._index(bad, 2)
+
+
+def test_validity_checks():
+    bv, func, _ = socket_view()
+    assert plugin._valid_view(bv) and not plugin._valid_view(None)
+    assert plugin._valid_instruction(bv, object()) and not plugin._valid_instruction(bv, None)
+    assert not plugin._valid_instruction(None, object())
+    assert plugin._valid_address(bv, 0x401000) and not plugin._valid_address(bv, None)
+    assert not plugin._valid_address(bv, True) and not plugin._valid_address(None, 0)
+
+
+def test_safe_wrapper_reports_failures():
+    def broken(bv):
+        raise RuntimeError("kaputt")
+
+    assert plugin._safe(broken)(None) is None
+    assert any("broken failed" in text and "kaputt" in text for text in logged("error"))
+    bn.UI_ENABLED = True
+    plugin._safe(broken)(None)
+    assert bn.MESSAGES and bn.MESSAGES[-1][3] == bn.MessageBoxIcon.ErrorIcon
+
+
+# --------------------------------------------------------------------------- mark at cursor
+
+
+def test_mark_at_cursor(env):
+    bv, func, t = env
+    user = bv.add_function(0x403000, "user")
+    bv.type_refs["sockaddr_in"] = [func, user]
+    statement = statement_with_port(func, t)
+    bn.queue_response("form", [0, KIND_ORDER.index(Kind.HOST)])
+    target, kind = plugin.cmd_mark_at_cursor(bv, statement)
+    assert target == Target.for_field("sockaddr_in", "sin_port", 2) and kind is Kind.HOST
+    assert stored(bv).kind_for(target) is Kind.HOST
+    assert func.reanalyze_count == 1 and user.reanalyze_count == 1
+    title, prompts, choices, defaults = bn.PROMPTS[-1][1]
+    assert title == "Network Order: mark"
+    assert choices[0] == ["field sockaddr_in.sin_port", "type in_port_t", "constant 0xbb01 at 0x401010"]
+    assert defaults == [0, KIND_ORDER.index(Kind.PORT)]
+    assert any("marked field sockaddr_in.sin_port as host" in text for text in logged("info"))
+
+
+def test_mark_at_cursor_defaults_to_the_existing_kind(env):
+    bv, func, t = env
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_field("sockaddr_in", "sin_port"), Kind.NET16))
+    bn.queue_response("form", None)
+    assert plugin.cmd_mark_at_cursor(bv, statement_with_port(func, t)) is None
+    assert bn.PROMPTS[-1][1][3] == [0, KIND_ORDER.index(Kind.NET16)]
+
+
+def test_mark_a_constant_at_cursor(env):
+    bv, func, t = env
+    statement = statement_with_port(func, t)
+    bn.queue_response("form", [2, KIND_ORDER.index(Kind.PORT)])
+    target, kind = plugin.cmd_mark_at_cursor(bv, statement)
+    assert target.scope == "address" and stored(bv).address_kind(0x401010, 0xBB01) is Kind.PORT
+    assert adapter.REGISTRY.any_addresses()
+
+
+def test_mark_at_cursor_without_targets(env):
+    bv, func, _ = env
+    h = func.hlil
+    empty = bn.HighLevelILAssign(h, var(h, "x", bn.IntegerType(8)), const(h, 1, 1))
+    assert plugin.cmd_mark_at_cursor(bv, empty) is None
+    assert any("Nothing to mark" in text for text in logged("info"))
+    bn.UI_ENABLED = True
+    plugin.cmd_mark_at_cursor(bv, empty)
+    assert bn.MESSAGES[-1][3] == bn.MessageBoxIcon.InformationIcon
+
+
+def test_mark_at_cursor_rejects_bad_answers(env):
+    bv, func, t = env
+    bn.queue_response("form", [7, 0])
+    assert plugin.cmd_mark_at_cursor(bv, statement_with_port(func, t)) is None
+    bn.queue_response("form", [0, 99])
+    assert plugin.cmd_mark_at_cursor(bv, statement_with_port(func, t)) is None
+    assert len([text for text in logged("error") if text.startswith("Cannot mark")]) == 2
+    assert stored(bv) == MarkSet()
+
+
+# --------------------------------------------------------------------------- unmark at cursor
+
+
+def test_unmark_at_cursor_single(env):
+    bv, func, t = env
+    statement = statement_with_port(func, t)
+    target = Target.for_field("sockaddr_in", "sin_port", 2)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(target, Kind.HOST))
+    assert plugin.cmd_unmark_at_cursor(bv, statement) == target
+    assert stored(bv) == MarkSet() and not bn.PROMPTS
+    assert func.reanalyze_count == 1
+
+
+def test_unmark_at_cursor_several(env):
+    bv, func, t = env
+    statement = statement_with_port(func, t)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_field("sockaddr_in", "sin_port"), Kind.HOST)
+                         .with_mark(Target.for_constant(0x401010, 0xBB01, 2), Kind.NET16))
+    bn.queue_response("choice", None)
+    assert plugin.cmd_unmark_at_cursor(bv, statement) is None
+    assert bn.PROMPTS[-1][1][2] == ["field sockaddr_in.sin_port -> host", "constant 0xbb01 at 0x401010 -> net16"]
+    bn.queue_response("choice", 5)
+    assert plugin.cmd_unmark_at_cursor(bv, statement) is None
+    assert any(text.startswith("Cannot unmark") for text in logged("error"))
+    bn.queue_response("choice", 1)
+    removed = plugin.cmd_unmark_at_cursor(bv, statement)
+    assert removed.scope == "address" and len(stored(bv)) == 1
+
+
+def test_unmark_at_cursor_with_nothing_marked(env):
+    bv, func, t = env
+    assert plugin.cmd_unmark_at_cursor(bv, statement_with_port(func, t)) is None
+    assert any("Nothing on this line is marked" in text for text in logged("info"))
+
+
+# --------------------------------------------------------------------------- mark by name, unmark
+
+
+def test_mark_by_name(env):
+    bv, func, _ = env
+    user = bv.add_function(0x403000, "user")
+    bv.type_refs["my_conf"] = [user]
+    bn.queue_response("form", ["struct my_conf.c2_port", KIND_ORDER.index(Kind.PORT)])
+    target, kind = plugin.cmd_mark_by_name(bv)
+    assert target == Target.for_field("my_conf", "c2_port") and kind is Kind.PORT
+    assert stored(bv).kind_for(target) is Kind.PORT and user.reanalyze_count == 1
+    bn.queue_response("form", ["my_ip_t", KIND_ORDER.index(Kind.IPV4)])
+    assert plugin.cmd_mark_by_name(bv)[0] == Target.for_type("my_ip_t")
+    assert len(stored(bv)) == 2
+
+
+def test_mark_by_name_rejects_bad_input(env):
+    bv, _, _ = env
+    for answer in (["a.b.c", 0], ["", 0], [None, 0], ["ok_t", 42]):
+        bn.queue_response("form", answer)
+        assert plugin.cmd_mark_by_name(bv) is None
+    assert len([text for text in logged("error") if text.startswith("Cannot mark")]) == 4
+    bn.queue_response("form", None)
+    assert plugin.cmd_mark_by_name(bv) is None
+    assert stored(bv) == MarkSet()
+
+
+def test_unmark(env):
+    bv, _, _ = env
+    assert plugin.cmd_unmark(bv) is None
+    assert any("This binary has no marks" in text for text in logged("info"))
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("a_t"), Kind.PORT)
+                         .with_mark(Target.for_type("b_t"), Kind.IPV4))
+    bn.queue_response("choice", None)
+    assert plugin.cmd_unmark(bv) is None
+    bn.queue_response("choice", -1)
+    assert plugin.cmd_unmark(bv) is None
+    bn.queue_response("choice", 1)
+    assert plugin.cmd_unmark(bv) == Target.for_type("b_t")
+    assert stored(bv).entries() == [(Target.for_type("a_t"), Kind.PORT)]
+    assert bn.PROMPTS[-1][1][2] == ["type a_t -> port", "type b_t -> ipv4"]
+
+
+# --------------------------------------------------------------------------- reports
+
+
+def test_show_rules(env):
+    bv, _, _ = env
+    report = plugin.cmd_show_rules(bv)
+    assert "No marks in this binary" in report and "sockaddr\\_in\\.sin\\_port" in report
+    assert not bv.reports and any("# Network Order" in text for text in logged("info"))
+    bn.UI_ENABLED = True
+    bn.Settings.values[KEY_BUILTIN_RULES] = False
+    report = plugin.cmd_show_rules(bv)
+    assert "Built-in rules are switched off" in report
+    assert bv.reports[-1][0] == "Network Order: rules and marks"
+
+
+def test_decode_at_address(env):
+    data = bytes.fromhex("020001bb0a000005") + bytes(8)
+    bv = bn.BinaryView(data, start=0x404000)
+    lines = plugin.cmd_decode_at_address(bv, 0x404000)
+    assert "port 443" in lines[1] and not bv.reports
+    assert any("address 10.0.0.5" in text for text in logged("info"))
+    bn.UI_ENABLED = True
+    plugin.cmd_decode_at_address(bv, 0x404002)
+    title, markdown, plain = bv.reports[-1]
+    assert title == "Network Order: data at 0x404002"
+    assert markdown.startswith("# Network\\-order data at 0x404002") and "port (2 bytes): 443" in plain
+
+
+# --------------------------------------------------------------------------- clear
+
+
+def test_clear_marks_without_ui(env):
+    bv, func, _ = env
+    assert plugin.cmd_clear_marks(bv) == 0
+    bv.type_refs["in_port_t"] = [func]
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("in_port_t"), Kind.HOST)
+                         .with_mark(Target.for_constant(0x401010, 1, 2), Kind.PORT))
+    assert plugin.cmd_clear_marks(bv) == 2
+    assert stored(bv) == MarkSet() and adapter.MARKS_KEY not in bv.metadata
+    assert func.reanalyze_count == 1  # referenced by both marks, refreshed once
+    assert not bn.MESSAGES
+
+
+def test_clear_marks_asks_in_the_ui(env):
+    bv, _, _ = env
+    bn.UI_ENABLED = True
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("t"), Kind.PORT))
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.NoButton)
+    assert plugin.cmd_clear_marks(bv) == 0 and len(stored(bv)) == 1
+    title, text, buttons, icon = bn.MESSAGES[-1]
+    assert "Remove all 1 marks" in text and buttons == bn.MessageBoxButtonSet.YesNoButtonSet
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.YesButton)
+    assert plugin.cmd_clear_marks(bv) == 1 and stored(bv) == MarkSet()
+
+
+# --------------------------------------------------------------------------- registration
+
+
+def test_register_is_idempotent_and_complete(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    assert plugin.register() is True
+    assert plugin.register() is False
+    assert [command.name for command in bn.PluginCommand.registered] == [entry[1] for entry in plugin.COMMANDS]
+    kinds = {command.name: command.kind for command in bn.PluginCommand.registered}
+    assert kinds["Network Order\\Mark at cursor..."] == "instruction"
+    assert kinds["Network Order\\Decode network-order data at address"] == "address"
+    assert bn.Settings.rejected == [] and set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
+    assert len(bn.ConstantRenderer._registered_renderers) == 1
+    assert bn.BinaryViewType.finalized_callbacks == [adapter.on_view_ready]
+    assert bn.BinaryViewType.initial_analysis_callbacks == [adapter.on_view_ready]
+
+
+def test_register_survives_optional_failures(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(bn.Settings, "register_group", fail)
+    monkeypatch.setattr(adapter, "register_renderer", fail)
+    monkeypatch.setattr(bn.BinaryViewType, "add_binaryview_finalized_event", staticmethod(fail))
+    assert plugin.register() is True
+    assert len(bn.PluginCommand.registered) == len(plugin.COMMANDS)
+    warnings = logged("warn")
+    assert any("settings unavailable" in text for text in warnings)
+    assert any("constant rendering unavailable" in text for text in warnings)
+    assert any("load on first use" in text for text in warnings)
+
+
+def test_rejected_settings_are_logged(monkeypatch):
+    monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
+    plugin._register_settings()
+    assert len([text for text in logged("warn") if text.startswith("could not register setting")]) == 3
+
+
+def test_registered_actions_are_wrapped(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin.register()
+    commands = {command.name: command for command in bn.PluginCommand.registered}
+    show = commands["Network Order\\Show rules and marks"]
+    bn.UI_ENABLED = True
+    assert show.action(None) is None  # failure logged, not raised
+    assert any("cmd_show_rules failed" in text for text in logged("error"))
+    bv, func, t = socket_view()
+    assert "Network Order" in show.action(bv)

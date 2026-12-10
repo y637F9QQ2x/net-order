@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+from net_order.core import Kind, MarkSet, Plausibility, RenderOptions, Target, decide, member_slots
+from net_order.core.rules import ConstantContext, FieldRef, MemberInfo, StoreSpan
+
+SIN_PORT = FieldRef(("sockaddr_in",), "sin_port", 2, 2)
+S_ADDR = FieldRef(("in_addr",), "s_addr", 0, 4)
+HEAD = StoreSpan(
+    ("sockaddr_in",),
+    0,
+    (MemberInfo("sin_family", 0, 2), MemberInfo("sin_port", 2, 2, ("in_port_t",)), MemberInfo("sin_addr", 4, 4)),
+)
+HEAD_FIELD = FieldRef(("sockaddr_in",), "sin_family", 0, 2)
+
+
+def text(rendering):
+    return None if rendering is None else rendering.text
+
+
+def test_issue_examples():
+    marks = MarkSet()
+    assert text(decide(0xBB01, 2, ConstantContext(field=SIN_PORT), marks)) == "htons(443)"
+    assert text(decide(0x0500000A, 4, ConstantContext(field=S_ADDR), marks)) == 'inet_addr("10.0.0.5")'
+    assert text(decide(0x0500000A, 4, ConstantContext(type_names=("in_addr_t",)), marks)) == 'inet_addr("10.0.0.5")'
+
+
+def test_big_endian_targets():
+    marks = MarkSet()
+    assert text(decide(0x01BB, 2, ConstantContext(field=SIN_PORT), marks, host_big_endian=True)) == "htons(443)"
+    assert decide(0x0800, 2, ConstantContext(type_names=("__be16",)), marks, host_big_endian=True) is None
+    assert text(decide(0x0008, 2, ConstantContext(type_names=("__be16",)), marks)) == "htons(0x800)"
+    assert text(decide(0x3412, 2, ConstantContext(type_names=("__le16",)), marks, host_big_endian=True)) == (
+        "__builtin_bswap16(0x1234)"
+    )
+
+
+def test_ipv6_addresses_written_in_pieces():
+    marks = MarkSet()
+    whole = FieldRef(("sockaddr_in6",), "sin6_addr", 8, 16)
+    assert text(decide(0xB80D0120, 4, ConstantContext(field=whole), marks)) == "htonl(0x20010db8)"
+    assert text(decide(0x0120, 2, ConstantContext(field=whole), marks)) == "htons(0x2001)"
+    words = FieldRef(("in6_addr",), "__u6_addr32", 0, 16)
+    assert text(decide(0x01000000, 4, ConstantContext(field=words), marks)) == "htonl(1)"
+    assert decide(0x0100, 2, ConstantContext(field=words), marks) is None  # a 2-byte write into 4-byte words
+
+
+def test_disabled_and_invalid_values():
+    marks = MarkSet()
+    context = ConstantContext(field=SIN_PORT)
+    assert decide(0xBB01, 2, context, marks, RenderOptions(enabled=False)) is None
+    assert decide(1 << 20, 2, context, marks) is None
+    assert decide(0xBB01, 3, context, marks) is None
+    assert decide("0xbb01", 2, context, marks) is None
+
+
+def test_no_rule_no_rendering():
+    assert decide(0xBB01, 2, ConstantContext(address=0x1000), MarkSet()) is None
+    assert decide(0xBB01, 2, ConstantContext(field=FieldRef(("mine",), "port", 0, 2)), MarkSet()) is None
+
+
+def test_builtin_switch():
+    options = RenderOptions(builtin_rules=False)
+    assert decide(0xBB01, 2, ConstantContext(field=SIN_PORT), MarkSet(), options) is None
+    marks = MarkSet().with_mark(Target.for_field("mine", "port"), Kind.PORT)
+    context = ConstantContext(field=FieldRef(("mine",), "port", 0, 2))
+    assert text(decide(0xBB01, 2, context, marks, options)) == "htons(443)"
+
+
+def test_host_marks_suppress_rendering():
+    context = ConstantContext(address=0x1000, field=SIN_PORT)
+    marks = MarkSet().with_mark(Target.for_field("sockaddr_in", "sin_port"), Kind.HOST)
+    assert decide(0xBB01, 2, context, marks) is None
+    marks = MarkSet().with_mark(Target.for_constant(0x1000, 0xBB01, 2), Kind.HOST)
+    assert decide(0xBB01, 2, context, marks) is None
+
+
+def test_address_marks_work_without_any_other_context():
+    marks = MarkSet().with_mark(Target.for_constant(0x401000, 0x0500000A, 4), Kind.IPV4)
+    context = ConstantContext(address=0x401000)
+    assert text(decide(0x0500000A, 4, context, marks)) == 'inet_addr("10.0.0.5")'
+    assert decide(0x0500000B, 4, context, marks) is None
+    port = MarkSet().with_mark(Target.for_constant(0x401000, 0xBB01, 4), Kind.PORT)
+    assert text(decide(0xBB01, 4, context, port)) == "htons(443)"  # int argument holding a port
+
+
+def test_address_marks_beat_wide_stores():
+    marks = MarkSet().with_mark(Target.for_constant(0x401000, 0x0500000A, 4), Kind.IPV4)
+    context = ConstantContext(address=0x401000, field=HEAD_FIELD, span=HEAD)
+    assert text(decide(0x0500000A, 4, context, marks)) == 'inet_addr("10.0.0.5")'
+
+
+def test_plausibility_option():
+    context = ConstantContext(field=SIN_PORT)
+    assert text(decide(0x0050, 2, context, MarkSet())) == "htons(20480)"
+    assert decide(0x0050, 2, context, MarkSet(), RenderOptions(plausibility=Plausibility.STRICT)) is None
+    assert decide(0, 2, context, MarkSet()) is None
+    assert text(decide(0, 2, context, MarkSet(), RenderOptions(plausibility=Plausibility.OFF))) == "htons(0)"
+
+
+def test_wide_store_renders_member_by_member():
+    context = ConstantContext(address=0x1000, field=HEAD_FIELD, span=HEAD)
+    rendering = decide(0x5C110002, 4, context, MarkSet())
+    assert rendering.composite and rendering.text == "AF_INET | htons(4444) << 16"
+    big = decide(0x0002115C, 4, context, MarkSet(), host_big_endian=True)
+    assert big.text == "AF_INET << 16 | htons(4444)"
+
+
+def test_wide_store_uses_marks_and_builtin_switch():
+    context = ConstantContext(field=HEAD_FIELD, span=HEAD)
+    marks = MarkSet().with_mark(Target.for_field("sockaddr_in", "sin_port"), Kind.HOST)
+    assert decide(0x5C110002, 4, context, marks) is None
+    # with built-ins off the port member still matches through its in_port_t type mark
+    marks = MarkSet().with_mark(Target.for_type("in_port_t"), Kind.NET16)
+    rendering = decide(0x5C110002, 4, context, marks, RenderOptions(builtin_rules=False))
+    assert rendering.text == "AF_INET | htons(0x115c) << 16"
+    assert decide(0x5C110002, 4, context, MarkSet(), RenderOptions(builtin_rules=False)) is None
+
+
+def test_wide_store_family_name_follows_the_os():
+    span = StoreSpan(("sockaddr_in6",), 0, (MemberInfo("sin6_family", 0, 2), MemberInfo("sin6_port", 2, 2)))
+    context = ConstantContext(field=FieldRef(("sockaddr_in6",), "sin6_family", 0, 2), span=span)
+    assert decide(0xBB010017, 4, context, MarkSet(), os_name="windows").text == "AF_INET6 | htons(443) << 16"
+    assert decide(0xBB01000A, 4, context, MarkSet(), os_name="linux").text == "AF_INET6 | htons(443) << 16"
+
+
+def test_span_is_ignored_when_the_store_is_not_wider_than_the_field():
+    context = ConstantContext(field=SIN_PORT, span=HEAD)
+    assert decide(0xBB01, 2, context, MarkSet()).text == "htons(443)"
+    unknown_size = ConstantContext(field=FieldRef(("sockaddr_in",), "sin_port", 2, 0), span=HEAD)
+    assert decide(0xBB01, 2, unknown_size, MarkSet()).text == "htons(443)"
+
+
+def test_member_slots():
+    slots = member_slots(HEAD, MarkSet())
+    assert [(slot.name, slot.kind, slot.family) for slot in slots] == [
+        ("sin_family", None, True), ("sin_port", Kind.PORT, False), ("sin_addr", Kind.IPV4, False)
+    ]
+    aliased = StoreSpan(("SOCKADDR_IN",), 0, HEAD.members)
+    assert member_slots(aliased, MarkSet())[1].kind is Kind.PORT
+    assert [slot.kind for slot in member_slots(HEAD, MarkSet(), builtin_rules=False)] == [None, None, None]

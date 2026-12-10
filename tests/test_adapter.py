@@ -1,0 +1,807 @@
+from __future__ import annotations
+
+import binaryninja as bn
+import pytest
+
+from net_order import bn_adapter as adapter
+from net_order.core import Kind, MarkSet, Plausibility, Target
+from net_order.core.config import KEY_BUILTIN_RULES, KEY_ENABLED, KEY_PLAUSIBILITY, SETTINGS, SETTINGS_GROUP
+from net_order.core.formatting import Piece, Rendering, render, render_composite
+from net_order.core.formatting import MemberSlot
+from netviews import const, field, socket_view, var, windows_in_addr
+
+T = bn.InstructionTextTokenType
+
+
+def register_settings():
+    settings = bn.Settings()
+    settings.register_group(SETTINGS_GROUP, "Network Order Constants")
+    import json
+
+    for key, properties in SETTINGS:
+        assert settings.register_setting(key, json.dumps(properties))
+
+
+def logged(level):
+    return [text for lvl, text, logger in bn.LOG if lvl == level and logger == adapter.LOGGER_NAME]
+
+
+def render_text(instr, value=None, precedence=1):
+    tokens = bn.HighLevelILTokenEmitter()
+    value = instr.constant if value is None else value
+    ok = adapter.render_constant(instr, instr.expr_type, value, tokens, precedence)
+    return tokens.text if ok else None
+
+
+def sin_port_assignment(h, t, value=0xBB01, address=0x401010):
+    c = const(h, value, 2, address)
+    dest = field(h, var(h, "addr", t.sockaddr_in), 2, 1, t.in_port_t, size=2)
+    bn.HighLevelILAssign(h, dest, c, address=address)
+    return c
+
+
+# --------------------------------------------------------------------------- logging and settings
+
+
+def test_log_levels():
+    for level in ("debug", "info", "warn", "error", "other"):
+        adapter.log(level, f"message {level}")
+    assert [(lvl, text) for lvl, text, _ in bn.LOG] == [
+        ("debug", "message debug"), ("info", "message info"), ("warn", "message warn"),
+        ("error", "message error"), ("info", "message other"),
+    ]
+    assert all(logger == "Network Order" for _, _, logger in bn.LOG)
+
+
+def test_read_options_defaults_and_values():
+    assert adapter.read_options() == adapter.RenderOptions()
+    register_settings()
+    bn.Settings.values.update({KEY_ENABLED: False, KEY_BUILTIN_RULES: False, KEY_PLAUSIBILITY: "strict"})
+    options = adapter.read_options()
+    assert (options.enabled, options.builtin_rules, options.plausibility) == (False, False, Plausibility.STRICT)
+
+
+def test_invalid_settings_are_logged_once():
+    register_settings()
+    bn.Settings.values[KEY_PLAUSIBILITY] = "loose"
+    assert adapter.read_options().plausibility is Plausibility.NORMAL
+    adapter.read_options()
+    assert len([text for text in logged("warn") if "plausibility" in text]) == 1
+
+
+def test_settings_read_failures_fall_back_to_defaults():
+    register_settings()
+    bn.Settings.fail_reads = True
+    assert adapter.read_options() == adapter.RenderOptions()
+
+
+def test_options_cache_is_shared_and_invalidated():
+    register_settings()
+    assert adapter.OPTIONS.get().enabled
+    bn.Settings.values[KEY_ENABLED] = False
+    assert adapter.OPTIONS.get().enabled  # cached
+    adapter.OPTIONS.invalidate()
+    assert not adapter.OPTIONS.get().enabled
+
+
+# --------------------------------------------------------------------------- marks storage
+
+
+def test_view_key():
+    bv, _, _ = socket_view(session_id=7, view_type="PE")
+    assert adapter.view_key(bv) == ("session", 7, "PE")
+    broken = bn.BinaryView(session_id=RuntimeError("closed"))
+    assert adapter.view_key(broken) == ("object", id(broken))
+
+
+def test_load_and_save_marks():
+    bv, _, _ = socket_view()
+    assert adapter.load_marks(bv) == MarkSet()
+    marks = MarkSet().with_mark(Target.for_type("my_port_t"), Kind.PORT)
+    adapter.save_marks(bv, marks)
+    assert bv.metadata[adapter.MARKS_KEY] == marks.to_json()
+    assert adapter.load_marks(bv) == marks
+    adapter.save_marks(bv, MarkSet())
+    assert adapter.MARKS_KEY not in bv.metadata
+    adapter.save_marks(bv, MarkSet())  # removing twice is fine
+
+
+def test_unreadable_marks_are_ignored_with_a_warning():
+    bv, _, _ = socket_view()
+    bv.metadata[adapter.MARKS_KEY] = "{broken"
+    assert adapter.load_marks(bv) == MarkSet()
+    bv.metadata[adapter.MARKS_KEY] = 42
+    assert adapter.load_marks(bv) == MarkSet()
+    bv.metadata_error = RuntimeError("database closed")
+    assert adapter.load_marks(bv) == MarkSet()
+    warnings = logged("warn")
+    assert len(warnings) == 3 and "database closed" in warnings[-1]
+
+
+def test_marks_for_caches_per_view():
+    bv, _, _ = socket_view(session_id=3)
+    marks = MarkSet().with_mark(Target.for_type("t"), Kind.PORT)
+    bv.metadata[adapter.MARKS_KEY] = marks.to_json()
+    assert adapter.marks_for(bv) == marks
+    bv.metadata.clear()
+    assert adapter.marks_for(bv) == marks  # served from the registry
+    other, _, _ = socket_view(session_id=4)
+    assert adapter.marks_for(other) == MarkSet()
+
+
+def test_update_marks_reads_saves_and_publishes():
+    bv, _, _ = socket_view()
+    target = Target.for_field("sockaddr_in", "sin_port")
+    updated = adapter.update_marks(bv, lambda marks: marks.with_mark(target, Kind.HOST))
+    assert updated.kind_for(target) is Kind.HOST
+    assert MarkSet.from_json(bv.metadata[adapter.MARKS_KEY]) == updated
+    assert adapter.REGISTRY.get(adapter.view_key(bv)) == updated
+    assert adapter.update_marks(bv, lambda marks: marks.without(target)) == MarkSet()
+    assert adapter.MARKS_KEY not in bv.metadata
+
+
+def test_on_view_ready_loads_stored_marks(monkeypatch):
+    bv, _, _ = socket_view()
+    marks = MarkSet().with_mark(Target.for_constant(0x401010, 0xBB01, 2), Kind.PORT)
+    bv.metadata[adapter.MARKS_KEY] = marks.to_json()
+    adapter.on_view_ready(bv)
+    assert adapter.REGISTRY.get(adapter.view_key(bv)) == marks and adapter.REGISTRY.any_addresses()
+
+    def explode(_bv):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(adapter, "load_marks", explode)
+    adapter.on_view_ready(bv)  # already loaded: nothing to do
+    assert not logged("warn")
+    adapter.REGISTRY.forget(adapter.view_key(bv))
+    adapter.on_view_ready(bv)
+    assert "could not load marks: boom" in logged("warn")
+
+
+# --------------------------------------------------------------------------- type names
+
+
+def test_type_names():
+    bv, _, t = socket_view()
+    assert adapter.type_names(None) == ()
+    assert adapter.type_names(bn.IntegerType(2)) == ()
+    assert adapter.type_names(t.in_port_t) == ("in_port_t",)  # no view: only the reference's own name
+    assert adapter.type_names(t.in_port_t, bv) == ("in_port_t",)
+    assert adapter.type_names(t.my_port_t, bv) == ("my_port_t", "in_port_t")
+    assert adapter.type_names(bv.get_type_by_id("id:in_port_t")) == ("in_port_t",)  # registered name
+    broken = bn.IntegerType(2, registered_name=RuntimeError("gone"))
+    assert adapter.type_names(broken) == ()
+
+
+def test_type_names_survive_lookup_failures():
+    bv, _, t = socket_view()
+
+    def fail(_id):
+        raise RuntimeError("no types")
+
+    bv.get_type_by_id = fail
+    # the id lookup fails, the lookup by name still follows the typedef chain
+    assert adapter.type_names(t.my_port_t, bv) == ("my_port_t", "in_port_t")
+    bv.get_type_by_name = fail
+    assert adapter.type_names(t.my_port_t, bv) == ("my_port_t",)
+    looping = bn.NamedTypeReferenceType(bn.NamedTypeReferenceClass.TypedefNamedTypeClass, "id:loop", "loop", 2)
+    other, _, _ = socket_view()
+    other._types_by_id["id:loop"] = looping
+    assert adapter.type_names(looping, other) == ("loop",)
+
+
+# --------------------------------------------------------------------------- context extraction
+
+
+def test_context_of_a_struct_field_assignment():
+    bv, func, t = socket_view()
+    c = sin_port_assignment(func.hlil, t)
+    context = adapter.constant_context(c, c.expr_type, 2)
+    assert context.address == 0x401010
+    assert context.type_names == ("in_port_t",)
+    assert context.field.struct_names == ("sockaddr_in",)
+    assert (context.field.field_name, context.field.field_offset, context.field.field_size) == ("sin_port", 2, 2)
+    assert context.span is None
+
+
+def test_context_through_pointers_and_typedefs():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 2)
+    dest = field(h, var(h, "p", bn.PointerType(t.SOCKADDR_IN)), 2, 1, t.in_port_t, size=2, deref=True)
+    bn.HighLevelILAssign(h, dest, c)
+    context = adapter.constant_context(c, c.expr_type, 2)
+    assert context.field.struct_names == ("SOCKADDR_IN", "sockaddr_in")
+    c2 = const(h, 0xBB01, 2)
+    dest2 = field(h, var(h, "q", t.PSOCKADDR_IN), 2, 1, None, size=2, deref=True)
+    bn.HighLevelILAssign(h, dest2, c2)
+    assert adapter.constant_context(c2, c2.expr_type, 2).field.field_name == "sin_port"
+    c3 = const(h, 0xBB01, 2)
+    dest3 = field(h, var(h, "r", bn.IntegerType(8)), 2, 1, None, size=2, deref=True)
+    bn.HighLevelILAssign(h, dest3, c3)
+    assert adapter.constant_context(c3, c3.expr_type, 2).field is None
+
+
+def test_context_of_nested_fields_and_anonymous_unions():
+    bv, func, t = socket_view(platform="windows-x86_64")
+    h = func.hlil
+    in_addr = windows_in_addr(bv)
+    sin = bv.define_named_type("sockaddr_in_w", bn.StructureType([
+        bn.StructureMember(bn.IntegerType(2), "sin_family", 0),
+        bn.StructureMember(bn.IntegerType(2), "sin_port", 2),
+        bn.StructureMember(in_addr, "sin_addr", 4),
+    ]), type_id="id:sockaddr_in_w")
+    union_type = bv.get_type_by_id("id:win_in_addr").members[0].type
+    c = const(h, 0x0500000A, 4)
+    sin_addr = field(h, var(h, "addr", sin), 4, 2, in_addr)
+    s_un = field(h, sin_addr, 0, 0, union_type)
+    s_addr = field(h, s_un, 0, 1, bn.IntegerType(4))
+    bn.HighLevelILAssign(h, s_addr, c)
+    context = adapter.constant_context(c, c.expr_type, 4)
+    assert context.field.struct_names == ("IN_ADDR",)
+    assert context.field.field_name == "S_addr"
+    tokens = bn.HighLevelILTokenEmitter()
+    assert adapter.render_constant(c, c.expr_type, c.constant, tokens, 1)
+    assert tokens.text == 'inet_addr("10.0.0.5")'
+
+
+def test_anonymous_aggregate_without_a_named_parent():
+    bv, func, _ = socket_view()
+    h = func.hlil
+    anonymous = bn.StructureType([bn.StructureMember(bn.IntegerType(2), "port", 0)])
+    c = const(h, 0xBB01, 2)
+    bn.HighLevelILAssign(h, field(h, var(h, "x", anonymous), 0, 0, None, size=2), c)
+    context = adapter.constant_context(c, c.expr_type, 2)
+    assert context.field.struct_names == () and context.field.field_name == "port"
+
+
+def test_context_of_an_array_element_in_in6_addr():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xB80D0120, 4)
+    in6_u = field(h, var(h, "a6", t.in6_addr), 0, 0, t.in6_union, size=16)
+    words = field(h, in6_u, 0, 2, bn.ArrayType(bn.IntegerType(4), 4), size=16)
+    element = bn.HighLevelILArrayIndex(h, words, const(h, 0, 4, address=0), expr_type=bn.IntegerType(4))
+    bn.HighLevelILAssign(h, element, c)
+    context = adapter.constant_context(c, c.expr_type, 4)
+    assert context.field.struct_names == ("in6_addr",) and context.field.field_name == "__u6_addr32"
+    assert context.span is None
+    assert render_text(c) == "htonl(0x20010db8)"
+    plain = const(h, 1, 4)
+    bn.HighLevelILAssign(h, bn.HighLevelILArrayIndex(h, var(h, "arr", bn.ArrayType(bn.IntegerType(4), 4)),
+                                                     const(h, 0, 4)), plain)
+    assert adapter.constant_context(plain, plain.expr_type, 4).field is None
+
+
+def test_context_of_variable_initialization_and_assignment():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 2)
+    bn.HighLevelILVarInit(h, bn.Variable("port", t.my_port_t), c)
+    assert adapter.constant_context(c, c.expr_type, 2).type_names == ("my_port_t", "in_port_t")
+    assert render_text(c) == "htons(443)"
+    c2 = const(h, 0xBB01, 2)
+    bn.HighLevelILAssign(h, var(h, "port2", t.in_port_t), c2)
+    assert adapter.constant_context(c2, c2.expr_type, 2).type_names == ("in_port_t",)
+    c3 = const(h, 0xBB01, 2)
+    bn.HighLevelILVarInit(h, bn.Variable("broken", RuntimeError("no type")), c3)
+    assert adapter.constant_context(c3, c3.expr_type, 2).type_names == ()
+
+
+@pytest.mark.parametrize("constant_on_the_left", [False, True])
+@pytest.mark.parametrize("comparison", [bn.HighLevelILCmpE, bn.HighLevelILCmpNe])
+def test_context_of_comparisons(comparison, constant_on_the_left):
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 2)
+    port = field(h, var(h, "addr", t.sockaddr_in), 2, 1, t.in_port_t, size=2)
+    comparison(h, c, port) if constant_on_the_left else comparison(h, port, c)
+    assert adapter.constant_context(c, c.expr_type, 2).field.field_name == "sin_port"
+    assert render_text(c) == "htons(443)"
+
+
+def test_ordering_comparisons_give_no_field():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 2)
+    bn.HighLevelILCmpUlt(h, field(h, var(h, "addr", t.sockaddr_in), 2, 1, None, size=2), c)
+    assert adapter.constant_context(c, c.expr_type, 2).field is None
+
+
+def test_context_looks_through_casts():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 4)
+    port = field(h, var(h, "addr", t.sockaddr_in), 2, 1, t.in_port_t, size=2)
+    bn.HighLevelILCmpE(h, bn.HighLevelILZx(h, port, size=4), c)
+    assert render_text(c) == "htons(443)"
+    c2 = const(h, 0xBB01, 2)
+    port2 = field(h, var(h, "addr2", t.sockaddr_in), 2, 1, t.in_port_t, size=2)
+    bn.HighLevelILAssign(h, port2, bn.HighLevelILLowPart(h, bn.HighLevelILSx(h, c2, size=4), size=2))
+    assert render_text(c2) == "htons(443)"
+
+
+def test_context_of_a_structure_initializer():
+    bv, func, t = socket_view()
+    h = func.hlil
+    family = const(h, 2, 2)
+    port = const(h, 0xBB01, 2, address=0x401020)
+    address = const(h, 0x0500000A, 4, address=0x401030)
+    fields = [bn.HighLevelILStructInitField(h, 0, 0, family), bn.HighLevelILStructInitField(h, 2, 1, port),
+              bn.HighLevelILStructInitField(h, 4, 2, address)]
+    bn.HighLevelILStructInit(h, fields, expr_type=t.sockaddr_in)
+    assert render_text(port) == "htons(443)"
+    assert render_text(address) == 'inet_addr("10.0.0.5")'
+    assert render_text(family) is None
+    orphan = const(h, 0xBB01, 2)
+    bn.HighLevelILStructInitField(h, 2, 1, orphan)  # no STRUCT_INIT around it
+    assert adapter.constant_context(orphan, orphan.expr_type, 2).field is None
+
+
+def test_context_of_call_arguments():
+    bv, func, t = socket_view()
+    h = func.hlil
+    callee = bn.FunctionType(bn.IntegerType(4), [bn.FunctionParameter(t.in_addr_t, "ip"),
+                                                 bn.FunctionParameter(t.in_port_t, "port")])
+    ip = const(h, 0x0500000A, 4)
+    port = const(h, 0xBB01, 4)
+    extra = const(h, 0xBB01, 2)
+    dest = bn.HighLevelILConstPtr(h, 0x402000, 8, expr_type=bn.PointerType(callee))
+    bn.HighLevelILCall(h, dest, [ip, port, extra])
+    assert render_text(ip) == 'inet_addr("10.0.0.5")'
+    assert render_text(port) == "htons(443)"
+    assert adapter.constant_context(extra, extra.expr_type, 2).type_names == ()  # beyond the prototype
+    typedef_callee = bv.define_named_type("connect_fn", callee)
+    port2 = const(h, 0xBB01, 2)
+    bn.HighLevelILTailcall(h, bn.HighLevelILConstPtr(h, 0x402000, 8, expr_type=bn.PointerType(typedef_callee)),
+                           [const(h, 1, 4), port2])
+    assert render_text(port2) == "htons(443)"
+
+
+def test_call_arguments_without_a_prototype():
+    bv, func, t = socket_view()
+    h = func.hlil
+    target = const(h, 0x402000, 4)
+    argument = const(h, 0xBB01, 2)
+    bn.HighLevelILCall(h, target, [argument])  # the constant is the call target, not an argument
+    assert adapter.constant_context(target, target.expr_type, 4).type_names == ()
+    assert adapter.constant_context(argument, argument.expr_type, 2).type_names == ()
+
+
+def test_context_of_return_values():
+    bv, _, t = socket_view()
+    func = bv.add_function(0x402000, "get_port", return_type=t.in_port_t)
+    h = func.hlil
+    c = const(h, 0xBB01, 2)
+    bn.HighLevelILRet(h, [c])
+    assert render_text(c) == "htons(443)"
+
+
+def test_context_of_switch_cases():
+    bv, func, t = socket_view()
+    h = func.hlil
+    ipv4 = const(h, 0x0008, 2)
+    ipv6 = const(h, 0xDD86, 2)
+    proto = field(h, var(h, "eth", bn.PointerType(t.ethhdr)), 12, 2, t.be16, size=2, deref=True)
+    case = bn.HighLevelILCase(h, [ipv4, ipv6], bn.HighLevelILBlock(h, []))
+    bn.HighLevelILSwitch(h, bn.HighLevelILZx(h, proto), bn.HighLevelILBlock(h, []), [case])
+    assert render_text(ipv4) == "htons(0x800)"
+    assert render_text(ipv6) == "htons(0x86dd)"
+    lonely = const(h, 0x0008, 2)
+    bn.HighLevelILCase(h, [lonely], bn.HighLevelILBlock(h, []))
+    assert adapter.constant_context(lonely, lonely.expr_type, 2).field is None
+
+
+def test_context_of_other_parents():
+    bv, func, t = socket_view()
+    h = func.hlil
+    lone = const(h, 0xBB01, 2, expr_type=t.in_port_t)
+    assert adapter.constant_context(lone, lone.expr_type, 2).type_names == ("in_port_t",)
+    added = const(h, 0xBB01, 2)
+    bn.HighLevelILAdd(h, var(h, "x", t.in_port_t), added)
+    context = adapter.constant_context(added, added.expr_type, 2)
+    assert context.type_names == () and context.field is None
+
+
+def test_member_lookup_fallbacks():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 2)
+    bn.HighLevelILAssign(h, field(h, var(h, "a", t.sockaddr_in), 2, 99, None, size=2), c)  # bad member index
+    assert adapter.constant_context(c, c.expr_type, 2).field.field_name == "sin_port"
+    c2 = const(h, 0xBB01, 2)
+    bn.HighLevelILAssign(h, field(h, var(h, "b", t.sockaddr_in), 40, None, None, size=2), c2)  # no member there
+    assert adapter.constant_context(c2, c2.expr_type, 2).field is None
+    c3 = const(h, 0xBB01, 2)
+    bn.HighLevelILAssign(h, field(h, var(h, "c", t.flags), 0, 0, None, size=2), c3)  # bit field
+    assert adapter.constant_context(c3, c3.expr_type, 2).field is None
+    unknown = bn.NamedTypeReferenceType(bn.NamedTypeReferenceClass.StructNamedTypeClass, "id:missing", "missing", 16)
+    c4 = const(h, 0xBB01, 2)
+    bn.HighLevelILAssign(h, field(h, var(h, "d", unknown), 2, 1, None, size=2), c4)
+    assert adapter.constant_context(c4, c4.expr_type, 2).field is None
+
+
+def test_member_index_must_agree_with_the_offset():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 2)
+    bn.HighLevelILAssign(h, field(h, var(h, "a", t.sockaddr_in), 2, 0, None, size=2), c)  # index 0 is sin_family
+    assert adapter.constant_context(c, c.expr_type, 2).field.field_name == "sin_port"
+
+
+def test_collapsed_ipv6_address_access():
+    bv, func, t = socket_view()
+    h = func.hlil
+    union = field(h, var(h, "a6", t.in6_addr), 0, 0, t.in6_union, size=16)
+    word = const(h, 0xB80D0120, 4)
+    bn.HighLevelILAssign(h, bn.HighLevelILArrayIndex(h, union, const(h, 0, 4, address=0)), word)
+    assert adapter.constant_context(word, word.expr_type, 4).field.field_name == "__in6_u"
+    assert render_text(word) == "htonl(0x20010db8)"
+    union2 = field(h, var(h, "b6", t.in6_addr), 0, 0, t.in6_union, size=16)
+    half = const(h, 0x0120, 2)
+    bn.HighLevelILAssign(h, bn.HighLevelILArrayIndex(h, union2, const(h, 1, 4, address=0)), half)
+    assert render_text(half) == "htons(0x2001)"
+
+
+def test_members_failure_falls_back_to_offsets():
+    bv, func, t = socket_view()
+    h = func.hlil
+    t.sockaddr_in_struct.fail_members = True
+    c = const(h, 0xBB01, 2)
+    bn.HighLevelILAssign(h, field(h, var(h, "a", t.sockaddr_in), 2, 1, None, size=2), c)
+    assert adapter.constant_context(c, c.expr_type, 2).field.field_name == "sin_port"
+    head = const(h, 0x5C110002, 4)
+    bn.HighLevelILAssign(h, field(h, var(h, "b", t.sockaddr_in), 0, None, None), head)
+    context = adapter.constant_context(head, head.expr_type, 4)
+    assert context.field.field_name == "sin_family" and context.span is None
+
+
+def test_wide_store_context_and_rendering():
+    bv, func, t = socket_view()
+    h = func.hlil
+    head = const(h, 0x5C110002, 4)
+    bn.HighLevelILAssign(h, field(h, var(h, "addr", t.sockaddr_in), 0, None, None), head)
+    context = adapter.constant_context(head, head.expr_type, 4)
+    assert context.field.field_name == "sin_family" and context.field.field_size == 2
+    assert [(m.name, m.offset, m.size) for m in context.span.members] == [("sin_family", 0, 2), ("sin_port", 2, 2)]
+    assert context.span.members[1].type_names == ("in_port_t",)
+    assert render_text(head) == "AF_INET | htons(4444) << 16"
+    assert render_text(head, precedence=bn.OperatorPrecedence.EqualityOperatorPrecedence) == (
+        "(AF_INET | htons(4444) << 16)"
+    )
+
+
+def test_wide_store_on_a_big_endian_target():
+    bv, func, t = socket_view(endianness=bn.Endianness.BigEndian, platform="linux-mips")
+    h = func.hlil
+    head = const(h, 0x0002115C, 4)
+    bn.HighLevelILAssign(h, field(h, var(h, "addr", t.sockaddr_in), 0, None, None), head)
+    assert render_text(head) == "AF_INET << 16 | htons(4444)"
+
+
+def test_il_failures_leave_a_partial_context():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 2, expr_type=t.in_port_t)
+    dest = field(h, var(h, "addr", t.sockaddr_in), 2, 1, RuntimeError("expr type failed"), size=2)
+    bn.HighLevelILAssign(h, dest, c)
+    context = adapter.constant_context(c, c.expr_type, 2)
+    assert context.type_names == ("in_port_t",)
+    assert context.field.field_name == "sin_port"  # read before the failure
+    assert any("reading the IL around a constant failed" in text for text in logged("warn"))
+    c.function = None  # the HLIL function went away
+    assert adapter.constant_context(c, c.expr_type, 2).type_names == ("in_port_t",)
+
+
+def test_parent_failures_are_tolerated():
+    bv, func, t = socket_view()
+    c = const(func.hlil, 0xBB01, 2, expr_type=t.in_port_t)
+    c._parent = RuntimeError("no parent")
+    assert adapter.constant_context(c, c.expr_type, 2).type_names == ("in_port_t",)
+
+
+def test_error_logging_is_capped():
+    for index in range(10):
+        adapter._report_error("rendering", RuntimeError(str(index)))
+    assert len([text for text in logged("warn") if text.startswith("rendering failed")]) == 3
+
+
+class _NoAddress:
+    """An instruction whose address cannot be read."""
+
+    function = None
+    parent = None
+
+    @property
+    def address(self):
+        raise RuntimeError("no address")
+
+
+def test_context_without_an_address():
+    assert adapter.constant_context(_NoAddress(), bn.IntegerType(2), 2).address is None
+
+
+# --------------------------------------------------------------------------- target properties
+
+
+def test_host_endianness_and_os():
+    bv, func, _ = socket_view()
+    c = const(func.hlil, 1, 2)
+    assert adapter.host_is_big_endian(c) is False
+    assert adapter._os_name(c) == "linux"
+    big, big_func, _ = socket_view(endianness=bn.Endianness.BigEndian, platform="windows-ppc")
+    assert adapter.host_is_big_endian(const(big_func.hlil, 1, 2)) is True
+    assert adapter.host_is_big_endian(object()) is False
+    assert adapter._os_name(object()) is None
+
+
+# --------------------------------------------------------------------------- tokens
+
+
+def test_emit_simple_rendering():
+    tokens = bn.HighLevelILTokenEmitter()
+    adapter.emit(tokens, render(Kind.PORT, 0xBB01, 2), 1)
+    assert [(token.type, token.text) for token in tokens.tokens] == [
+        (T.TextToken, "htons"), (T.BraceToken, "("), (T.IntegerToken, "443"), (T.BraceToken, ")"),
+    ]
+    assert (tokens.tokens[2].value, tokens.tokens[2].size) == (443, 2)
+    tokens = bn.HighLevelILTokenEmitter()
+    adapter.emit(tokens, render(Kind.IPV4, 0x0500000A, 4), 1)
+    assert tokens.tokens[2].type == T.StringToken and tokens.tokens[2].text == '"10.0.0.5"'
+
+
+def test_emit_composite_with_parentheses():
+    slots = [MemberSlot("sin_family", 0, 2, None, True), MemberSlot("sin_port", 2, 2, Kind.PORT)]
+    rendering = render_composite(slots, 0, 0x5C110002, 4)
+    tokens = bn.HighLevelILTokenEmitter()
+    adapter.emit(tokens, rendering, bn.OperatorPrecedence.AddOperatorPrecedence)
+    assert tokens.text == "(AF_INET | htons(4444) << 16)"
+    operators = [token.text for token in tokens.tokens if token.type == T.OperationToken]
+    assert operators == ["|", "<<"]
+
+
+def test_emit_builds_every_token_before_appending():
+    class FailingEmitter(bn.HighLevelILTokenEmitter):
+        def append(self, tokens):
+            raise RuntimeError("emitter closed")
+
+    bad = Rendering(Kind.PORT, (Piece("unknown-role", "x"),), 1)
+    tokens = bn.HighLevelILTokenEmitter()
+    with pytest.raises(KeyError):
+        adapter.emit(tokens, bad, 1)
+    assert tokens.tokens == []  # nothing was appended
+    with pytest.raises(RuntimeError):
+        adapter.emit(FailingEmitter(), render(Kind.PORT, 0xBB01, 2), 1)
+
+
+# --------------------------------------------------------------------------- renderer
+
+
+def test_accepts_type():
+    bv, _, t = socket_view()
+    assert adapter.accepts_type(bn.IntegerType(2)) and adapter.accepts_type(bn.IntegerType(4))
+    assert not adapter.accepts_type(bn.IntegerType(1)) and not adapter.accepts_type(bn.IntegerType(8))
+    assert not adapter.accepts_type(bn.EnumerationType(4))
+    assert not adapter.accepts_type(bn.CharType())
+    assert not adapter.accepts_type(bn.PointerType(bn.IntegerType(4), 4))
+    assert not adapter.accepts_type(bn.WideCharType(2))
+    assert adapter.accepts_type(t.in_port_t) and adapter.accepts_type(t.in_addr_t)
+    assert not adapter.accepts_type(t.wide_t)
+    assert not adapter.accepts_type(t.in_addr)  # a structure reference
+    assert not adapter.accepts_type(None)
+    exploding = bn.IntegerType(2)
+    exploding._width = RuntimeError("width")
+    assert not adapter.accepts_type(exploding)
+    register_settings()
+    bn.Settings.values[KEY_ENABLED] = False
+    adapter.OPTIONS.invalidate()
+    assert not adapter.accepts_type(bn.IntegerType(2))
+
+
+def test_renderer_class_end_to_end():
+    bv, func, t = socket_view()
+    c = sin_port_assignment(func.hlil, t)
+    renderer = adapter.NetworkOrderRenderer()
+    assert renderer.renderer_name == adapter.RENDERER_NAME
+    assert renderer.is_valid_for_type(func.hlil, c.expr_type)
+    tokens = bn.HighLevelILTokenEmitter()
+    assert renderer.render_constant(c, c.expr_type, -17663, tokens, None, 1)
+    assert tokens.text == "htons(443)"
+
+
+def test_render_constant_early_exits():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = sin_port_assignment(h, t)
+    tokens = bn.HighLevelILTokenEmitter()
+    assert not adapter.render_constant(c, bn.IntegerType(8), 0xBB01, tokens, 1)
+    assert not adapter.render_constant(c, c.expr_type, 1 << 20, tokens, 1)
+    assert not adapter.render_constant(c, c.expr_type, 0, tokens, 1)
+    plain = const(h, 0x1234, 4)
+    bn.HighLevelILAdd(h, var(h, "x", bn.IntegerType(4)), plain)
+    assert not adapter.render_constant(plain, plain.expr_type, 0x1234, tokens, 1)
+    assert adapter.view_key(bv) not in adapter.REGISTRY  # no rule could match, the marks were never read
+    assert tokens.tokens == []
+
+
+def test_render_constant_respects_the_settings():
+    bv, func, t = socket_view()
+    c = sin_port_assignment(func.hlil, t, value=0)
+    register_settings()
+    assert render_text(c, 0) is None
+    bn.Settings.values[KEY_PLAUSIBILITY] = "off"
+    adapter.OPTIONS.invalidate()
+    assert render_text(c, 0) == "htons(0)"
+    bn.Settings.values[KEY_ENABLED] = False
+    adapter.OPTIONS.invalidate()
+    assert render_text(c, 0) is None
+    bn.Settings.values.update({KEY_ENABLED: True, KEY_BUILTIN_RULES: False})
+    adapter.OPTIONS.invalidate()
+    assert render_text(c, 0xBB01) is None
+
+
+def test_render_constant_with_marks():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = sin_port_assignment(h, t)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_field("sockaddr_in", "sin_port"), Kind.HOST))
+    assert render_text(c) is None
+    plain = const(h, 0x0500000A, 4, address=0x401200)
+    bn.HighLevelILAdd(h, var(h, "x", bn.IntegerType(4)), plain)
+    assert render_text(plain) is None
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401200, 0x0500000A, 4), Kind.IPV4))
+    assert render_text(plain) == 'inet_addr("10.0.0.5")'
+    other = const(h, 0x0600000A, 4, address=0x401200)
+    bn.HighLevelILAdd(h, var(h, "y", bn.IntegerType(4)), other)
+    assert render_text(other) is None
+
+
+def test_address_marks_of_other_views_do_not_leak():
+    bv, func, _ = socket_view(session_id=1)
+    other, _, _ = socket_view(session_id=2)
+    adapter.update_marks(other, lambda marks: marks.with_mark(Target.for_constant(0x401200, 1, 4), Kind.NET32))
+    plain = const(func.hlil, 1, 4, address=0x401200)
+    assert adapter.REGISTRY.any_addresses()
+    assert render_text(plain) is None
+    assert adapter.view_key(bv) in adapter.REGISTRY  # loaded (empty) on the way
+
+
+def test_render_constant_on_a_big_endian_target():
+    bv, func, t = socket_view(endianness=bn.Endianness.BigEndian, platform="linux-mips")
+    h = func.hlil
+    c = sin_port_assignment(h, t, value=0x01BB)
+    assert render_text(c) == "htons(443)"
+    be = const(h, 0x0800, 2, expr_type=t.be16)
+    assert render_text(be) is None  # already readable on a big-endian target
+
+
+def test_render_constant_failures_are_contained():
+    bv, func, t = socket_view()
+    c = sin_port_assignment(func.hlil, t)
+
+    class FailingEmitter(bn.HighLevelILTokenEmitter):
+        def append(self, tokens):
+            raise RuntimeError("emitter closed")
+
+    assert not adapter.render_constant(c, c.expr_type, 0xBB01, FailingEmitter(), 1)
+    assert any("rendering a constant failed" in text for text in logged("warn"))
+
+
+def test_register_renderer_once():
+    assert adapter.register_renderer() is True
+    assert adapter.register_renderer() is True
+    assert len(bn.ConstantRenderer._registered_renderers) == 1
+    assert bn.ConstantRenderer._registered_renderers[0].renderer_name == "NetworkOrderConstants"
+
+
+# --------------------------------------------------------------------------- command support
+
+
+def test_targets_at_an_assignment():
+    bv, func, t = socket_view()
+    h = func.hlil
+    c = const(h, 0xBB01, 2)
+    port = field(h, var(h, "addr", t.sockaddr_in), 2, 1, t.in_port_t, size=2)
+    statement = bn.HighLevelILAssign(h, port, c)
+    targets = adapter.targets_at(statement)
+    assert [target.label for target in targets] == [
+        "field sockaddr_in.sin_port", "type in_port_t", "constant 0xbb01 at 0x401010",
+    ]
+    assert [target.width for target in targets] == [2, 2, 2]
+
+
+def test_targets_of_variables_and_limits():
+    bv, func, t = socket_view()
+    h = func.hlil
+    init = bn.HighLevelILVarInit(h, bn.Variable("port", t.my_port_t), const(h, 0x50, 1))
+    assert [target.label for target in adapter.targets_at(init)] == ["type my_port_t"]
+    statement = bn.HighLevelILAssign(h, var(h, "p", t.in_port_t), var(h, "q", t.in_port_t))
+    assert [target.label for target in adapter.targets_at(statement)] == ["type in_port_t"]
+    calls = bn.HighLevelILCall(h, const(h, 0x402000, 8), [const(h, value, 4, address=value) for value in range(1, 50)])
+    assert len(adapter.targets_at(calls)) == adapter.MAX_TARGETS
+    assert len(adapter.targets_at(calls, limit=3)) == 3
+
+
+def test_targets_skip_unmarkable_things():
+    bv, func, t = socket_view()
+    h = func.hlil
+    anonymous = bn.StructureType([bn.StructureMember(bn.IntegerType(2), "port", 0)])
+    statement = bn.HighLevelILAssign(h, field(h, var(h, "x", anonymous), 0, 0, None, size=2),
+                                     var(h, "w", t.wide_t))
+    assert adapter.targets_at(statement) == []
+    weird = bv.define_named_type("weird", bn.StructureType([bn.StructureMember(bn.IntegerType(2), "bad\x01name", 0)]))
+    statement2 = bn.HighLevelILAssign(h, field(h, var(h, "y", weird), 0, 0, None, size=2), const(h, 1 << 20, 2))
+    assert adapter.targets_at(statement2) == []
+    structure_ref = bn.HighLevelILAssign(h, var(h, "z", t.in_addr), var(h, "z2", None))
+    assert adapter.targets_at(structure_ref) == []
+
+
+def test_targets_at_survive_traversal_errors():
+    class Broken:
+        def traverse(self, *args, **kwargs):
+            raise RuntimeError("stale instruction")
+
+    assert adapter.targets_at(Broken()) == []
+    assert any("could not read this line" in text for text in logged("warn"))
+
+
+def test_typedef_target_edge_cases():
+    assert adapter._typedef_target(bn.IntegerType(2)) is None
+    struct_ref = bn.NamedTypeReferenceType(bn.NamedTypeReferenceClass.StructNamedTypeClass, "id:s", "s", 2)
+    assert adapter._typedef_target(struct_ref) is None
+    bad_name = bn.NamedTypeReferenceType(bn.NamedTypeReferenceClass.TypedefNamedTypeClass, "id:b", "b\x00", 2)
+    assert adapter._typedef_target(bad_name) is None
+
+
+def test_current_function():
+    bv, func, _ = socket_view()
+    assert adapter.current_function(const(func.hlil, 1, 2)) is func
+    assert adapter.current_function(object()) is None
+
+
+def test_functions_for_target():
+    bv, func, _ = socket_view()
+    user = bv.add_function(0x403000, "user")
+    bv.type_refs["sockaddr_in"] = [func, user]
+    bv.type_refs["in_port_t"] = [user]
+    assert adapter.functions_for_target(bv, Target.for_field("sockaddr_in", "sin_port")) == [func, user]
+    assert adapter.functions_for_target(bv, Target.for_type("in_port_t")) == [user]
+    assert adapter.functions_for_target(bv, Target.for_field("*", "port")) == []
+    assert adapter.functions_for_target(bv, Target.for_constant(0x401010, 1, 2)) == [func]
+    assert adapter.functions_for_target(bv, Target.for_constant(0x500000, 1, 2)) == []
+    bv.code_refs_error = RuntimeError("no refs")
+    assert adapter.functions_for_target(bv, Target.for_type("in_port_t")) == []
+    assert any("could not list functions" in text for text in logged("debug"))
+
+
+def test_functions_for_target_skips_references_without_functions():
+    class View:
+        def get_code_refs_for_type(self, name, max_items=None):
+            return [bn.ReferenceSource(None, None, 0x10)]
+
+    assert adapter.functions_for_target(View(), Target.for_type("t")) == []
+
+
+def test_refresh_functions():
+    bv, func, _ = socket_view()
+    second = bv.add_function(0x403000, "second")
+    failing = bv.add_function(0x404000, "failing")
+    failing.reanalyze_error = RuntimeError("locked")
+    nameless = bv.add_function(0x405000, "nameless")
+    nameless._start = RuntimeError("deleted")
+    assert adapter.refresh_functions([func, None, func, second, failing, nameless]) == 2
+    assert (func.reanalyze_count, second.reanalyze_count) == (1, 1)
+    assert any("could not refresh" in text for text in logged("debug"))
+    assert adapter.refresh_functions([func, second], limit=1) == 1
+
+
+def test_describe_address():
+    data = bytes.fromhex("020001bb0a000005") + bytes(8)
+    bv = bn.BinaryView(data, start=0x404000)
+    lines = adapter.describe_address(bv, 0x404000)
+    assert lines[1] == "sockaddr_in (16-bit family): AF_INET (2), port 443, address 10.0.0.5"
+    assert adapter.describe_address(bv, 0x500000) == ["No readable bytes at 0x500000."]
+    big = bn.BinaryView(bytes.fromhex("000201bb0a000005"), start=0, endianness=bn.Endianness.BigEndian)
+    assert "port 443" in adapter.describe_address(big, 0)[1]
+    broken = bn.BinaryView(data, start=0, endianness=RuntimeError("closed"), platform=bn.Platform(RuntimeError("x")))
+    assert "port 443" in adapter.describe_address(broken, 0)[1]
