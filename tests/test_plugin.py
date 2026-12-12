@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import binaryninja as bn
 import pytest
 
@@ -190,6 +192,24 @@ def test_mark_by_name_rejects_bad_input(env):
     assert stored(bv) == MarkSet()
 
 
+def test_mark_by_name_resolves_dotted_type_names(env):
+    bv, _, _ = env
+    bv.define_named_type("main.Port", bn.IntegerType(2))
+    bv.define_named_type("main.Config", bn.StructureType([bn.StructureMember(bn.IntegerType(2), "c2_port", 0)]))
+    bn.queue_response("form", ["main.Port", KIND_ORDER.index(Kind.PORT)])
+    target, kind = plugin.cmd_mark_by_name(bv)
+    assert target == Target.for_type("main.Port") and kind is Kind.PORT
+    assert stored(bv).kind_for(Target.for_type("main.Port")) is Kind.PORT
+    bn.queue_response("form", ["struct main.Config.c2_port", KIND_ORDER.index(Kind.PORT)])
+    assert plugin.cmd_mark_by_name(bv)[0] == Target.for_field("main.Config", "c2_port")
+    bn.queue_response("form", ["other.Port", KIND_ORDER.index(Kind.PORT)])
+    assert plugin.cmd_mark_by_name(bv)[0] == Target.for_field("other", "Port")  # not a type: a field, as before
+    bn.queue_response("form", ["other.Config.c2_port", 0])
+    assert plugin.cmd_mark_by_name(bv) is None
+    assert any(text.startswith("Cannot mark") for text in logged("error"))
+    assert len(stored(bv)) == 3
+
+
 def test_unmark(env):
     bv, _, _ = env
     assert plugin.cmd_unmark(bv) is None
@@ -261,6 +281,33 @@ def test_clear_marks_asks_in_the_ui(env):
     assert plugin.cmd_clear_marks(bv) == 1 and stored(bv) == MarkSet()
 
 
+def test_clearing_many_marks_queries_each_structure_once(env):
+    bv, func, _ = env
+    functions = [func, bv.add_function(0x403000, "second"), bv.add_function(0x404000, "third")]
+    bv.type_refs["s"] = [functions[index % 3] for index in range(5000)]
+    document = {"version": 1,
+                "fields": [{"struct": "s", "field": f"f{index}", "kind": "port"} for index in range(5000)]}
+    marks = MarkSet.from_json(json.dumps(document))
+    assert len(marks) == 5000
+    bv.metadata[adapter.MARKS_KEY] = marks.to_json()
+    queries, consumed = [], [0]
+    original = bv.get_code_refs_for_type
+
+    def counting(name, max_items=None):
+        queries.append(str(name))
+        for reference in original(name, max_items=max_items):
+            consumed[0] += 1
+            yield reference
+
+    bv.get_code_refs_for_type = counting
+    assert plugin.cmd_clear_marks(bv) == 5000
+    assert queries == ["s"]
+    assert consumed[0] <= adapter.MAX_REFRESH * 8
+    assert [function.reanalyze_count for function in functions] == [1, 1, 1]
+    assert any("removed 5000 mark(s); re-analyzing 3 function(s)" in text for text in logged("info"))
+    assert stored(bv) == MarkSet()
+
+
 # --------------------------------------------------------------------------- registration
 
 
@@ -299,6 +346,39 @@ def test_rejected_settings_are_logged(monkeypatch):
     monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
     plugin._register_settings()
     assert len([text for text in logged("warn") if text.startswith("could not register setting")]) == 3
+
+
+def test_registering_the_settings_twice_is_quiet():
+    plugin._register_settings()
+    key, properties = plugin.SETTINGS[0]
+    assert bn.Settings().register_setting(key, json.dumps(properties)) is False  # the core refuses duplicates
+    plugin._register_settings()  # a second copy of the plugin, or a reload
+    assert not [text for text in logged("warn") if text.startswith("could not register setting")]
+    assert bn.Settings.rejected == []
+    assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
+
+
+def test_settings_of_the_first_release_carry_over_when_registering(monkeypatch):
+    # Binary Ninja carries values of the alias keys over by itself (modelled by the fake) ...
+    bn.Settings.values.update({"netOrder.enabled": False, "netOrder.plausibility": "strict"})
+    plugin._register_settings()
+    options = adapter.read_options()
+    assert (options.enabled, options.plausibility.value) == (False, "strict")
+    # ... and the plugin copies them itself when an older copy still has the old keys registered.
+    bn._reset()
+    bn.Settings.honor_aliases = False
+    settings = bn.Settings()
+    settings.register_group("netOrder", "Network Order Constants")
+    for key, properties in plugin.SETTINGS:
+        legacy = properties["aliases"][0]
+        old = {name: value for name, value in properties.items() if name != "aliases"}
+        assert settings.register_setting(legacy, json.dumps(old))
+    bn.Settings.values["netOrder.builtinRules"] = False
+    plugin._register_settings()
+    assert adapter.read_options().builtin_rules is False
+    assert "settings carried over from netOrder.*: net_order.builtinRules" in logged("info")
+    plugin._register_settings()  # a reload: nothing more to carry over, nothing logged again
+    assert logged("info").count("settings carried over from netOrder.*: net_order.builtinRules") == 1
 
 
 def test_registered_actions_are_wrapped(monkeypatch):

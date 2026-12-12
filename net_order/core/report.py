@@ -9,7 +9,7 @@ from .kinds import KIND_ORDER
 from .marks import SCOPE_ADDRESS, SCOPE_FIELD, MarkSet
 from .rules import ALIASES_BY_CANONICAL, builtin_rule_rows
 
-__all__ = ["decode_report", "escape_markdown", "rules_report"]
+__all__ = ("decode_report", "escape_markdown", "rules_report")
 
 _MARKDOWN_SPECIAL = "\\`*_{}[]<>()#+-.!|"
 
@@ -80,4 +80,3 @@ def decode_report(lines: Iterable[str], title: str = "Network-order data") -> st
     body.extend(line.replace("```", "'''") for line in items)
     body.extend(["```", ""])
     return "\n".join(body)
-

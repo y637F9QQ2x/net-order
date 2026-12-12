@@ -8,7 +8,8 @@ knows about Binary Ninja.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .addresses import int_to_ipv4
 from .byteorder import stored_to_logical, try_unsigned
@@ -17,7 +18,7 @@ from .errors import ParseError
 from .kinds import Kind, parse_kind
 from .plausibility import Plausibility, parse_plausibility, passes
 
-__all__ = [
+__all__ = (
     "AF_INET",
     "AF_INET6_BY_OS",
     "BITWISE_OR_PRECEDENCE",
@@ -36,7 +37,7 @@ __all__ = [
     "format_number",
     "render",
     "render_composite",
-]
+)
 
 ROLE_NAME = "name"
 ROLE_OPEN = "open"
@@ -52,8 +53,8 @@ ROLE_TEXT = "text"
 BITWISE_OR_PRECEDENCE = 5
 
 AF_INET = 2
-#: ``AF_INET6`` differs between operating systems.
-AF_INET6_BY_OS: Dict[str, int] = {
+#: ``AF_INET6`` differs between operating systems (read-only).
+AF_INET6_BY_OS: Mapping[str, int] = MappingProxyType({
     "linux": 10,
     "windows": 23,
     "darwin": 30,
@@ -62,16 +63,16 @@ AF_INET6_BY_OS: Dict[str, int] = {
     "openbsd": 24,
     "netbsd": 24,
     "solaris": 26,
-}
+})
 
-_CALL_NAMES: Dict[Kind, str] = {
+_CALL_NAMES: Mapping[Kind, str] = MappingProxyType({
     Kind.NET16: "htons",
     Kind.BE16: "htons",
     Kind.NET32: "htonl",
     Kind.BE32: "htonl",
     Kind.LE16: "__builtin_bswap16",
     Kind.LE32: "__builtin_bswap32",
-}
+})
 
 
 @dataclass(frozen=True)

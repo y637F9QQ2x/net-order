@@ -40,7 +40,7 @@ from .rules import (
 )
 from .sockaddr import Sockaddr, decode_sockaddr, describe_bytes, os_from_platform
 
-__all__ = [
+__all__ = (
     "BUILTIN_FIELD_RULES",
     "BUILTIN_TYPE_RULES",
     "CachedValue",
@@ -96,4 +96,4 @@ __all__ = [
     "stored_to_logical",
     "to_unsigned",
     "try_unsigned",
-]
+)

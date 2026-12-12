@@ -1,3 +1,6 @@
+# Network Order Constants is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
@@ -7,5 +10,6 @@ source = ["net_order/core"]
 branch = true
 
 [tool.coverage.report]
+include = ["net_order/core/*"]
 show_missing = true
 fail_under = 90

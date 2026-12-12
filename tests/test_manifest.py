@@ -62,15 +62,27 @@ def test_type_api_and_platforms(manifest):
 
 
 def test_descriptions(manifest):
+    from net_order import plugin
+    from net_order.core.config import SETTINGS
+
     assert manifest["description"] == "Render network-order constants as htons/inet_addr"
     assert 0 < len(manifest["description"]) <= 50
-    assert manifest["longdescription"] == ""
+    # 100+ characters are shown in the Extension Manager instead of the README
+    long = manifest["longdescription"]
+    assert len(long) >= 100
+    assert "## Features" in long and "## Usage" in long
+    assert "Plugins > Network Order" in long
+    for _, name, _, _, _ in plugin.COMMANDS:
+        assert name.split("\\")[-1] in long, name
+    for key, _ in SETTINGS:
+        assert key in long, key
+    assert re.search(r"\]\((?!https://)", long) is None, "only absolute https links"
 
 
 def test_version_matches_the_package(manifest):
     from net_order import __version__
 
-    assert manifest["version"] == "1.0.0" == __version__
+    assert manifest["version"] == "1.0.1" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
@@ -113,6 +125,10 @@ def test_gitignore_entries():
 
 def test_pyproject_configuration():
     text = _read_bytes("pyproject.toml").decode("utf-8")
+    assert text.splitlines()[0] == (
+        "# Network Order Constants is a Binary Ninja plugin, not an installable Python distribution."
+    )
+    assert 'include = ["net_order/core/*"]' in text
     assert "[tool.pytest.ini_options]" in text
     assert 'testpaths = ["tests"]' in text
     assert 'addopts = "--import-mode=importlib -q"' in text

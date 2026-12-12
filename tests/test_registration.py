@@ -67,8 +67,14 @@ def test_entry_point_registers_under_a_random_package_name(unload):
     assert [command.name for command in bn.PluginCommand.registered] == [entry[1] for entry in plugin.COMMANDS]
     assert all(command.description for command in bn.PluginCommand.registered)
     assert all(callable(command.action) and callable(command.is_valid) for command in bn.PluginCommand.registered)
-    assert bn.Settings.groups == {"netOrder": "Network Order Constants"}
-    assert set(bn.Settings.schema) == {"netOrder.enabled", "netOrder.builtinRules", "netOrder.plausibility"}
+    assert bn.Settings.groups == {"net_order": "Network Order Constants"}
+    assert set(bn.Settings.schema) == {"net_order.enabled", "net_order.builtinRules", "net_order.plausibility"}
+    # the keys of the first release are aliases, so values stored under them carry over
+    assert {key: properties["aliases"] for key, properties in bn.Settings.schema.items()} == {
+        "net_order.enabled": ["netOrder.enabled"],
+        "net_order.builtinRules": ["netOrder.builtinRules"],
+        "net_order.plausibility": ["netOrder.plausibility"],
+    }
     assert bn.Settings.rejected == []
     assert len(bn.ConstantRenderer._registered_renderers) == 1
     assert len(bn.BinaryViewType.finalized_callbacks) == 1

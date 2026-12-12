@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["ParseError"]
+__all__ = ("ParseError",)
 
 
 class ParseError(ValueError):

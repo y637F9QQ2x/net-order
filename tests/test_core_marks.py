@@ -87,6 +87,36 @@ def test_parse_name_target_rejects(text):
         parse_name_target(text)
 
 
+def test_parse_name_target_with_dotted_type_names():
+    is_type = {"main.Port", "main.Config"}.__contains__
+    assert parse_name_target("main.Port", is_type_name=is_type) == Target.for_type("main.Port")
+    assert parse_name_target("main.Config.c2_port", is_type_name=is_type) == Target.for_field("main.Config", "c2_port")
+    assert parse_name_target("struct main.Config.c2_port", is_type_name=is_type) == Target.for_field(
+        "main.Config", "c2_port")
+    assert parse_name_target("sockaddr_in.sin_port", is_type_name=is_type) == Target.for_field(
+        "sockaddr_in", "sin_port")
+    assert parse_name_target("in_port_t", is_type_name=is_type) == Target.for_type("in_port_t")
+    assert parse_name_target("*.port", is_type_name=is_type) == Target.for_field("*", "port")
+    for text in ("in_addr.S_un.S_addr", "main.Config.", "main.Config.a.b"):
+        with pytest.raises(ParseError):
+            parse_name_target(text, is_type_name=is_type)
+    # without the predicate every name parses exactly as before
+    assert parse_name_target("main.Port") == Target.for_field("main", "Port")
+    with pytest.raises(ParseError):
+        parse_name_target("main.Config.c2_port")
+
+
+def test_parse_name_target_predicate_failures_raise_parse_error():
+    def broken(name):
+        raise RuntimeError("no view")
+
+    with pytest.raises(ParseError, match="could not look up"):
+        parse_name_target("main.Port", is_type_name=broken)
+    assert parse_name_target("in_port_t", is_type_name=broken) == Target.for_type("in_port_t")  # never asked
+    with pytest.raises(ParseError):
+        parse_name_target("main.Port", is_type_name="main.Port")
+
+
 # --------------------------------------------------------------------------- mark sets
 
 
@@ -227,6 +257,45 @@ def test_json_size_and_count_limits(monkeypatch):
     monkeypatch.setattr(m, "MAX_MARKS", 1)
     with pytest.raises(ParseError):
         MarkSet.from_json('{"version": 1, "types": [{"name": "a", "kind": "port"}, {"name": "b", "kind": "port"}]}')
+
+
+def test_to_json_refuses_sets_too_large_to_read_back(monkeypatch):
+    monkeypatch.setattr(m, "MAX_JSON_LENGTH", 400)
+    marks = MarkSet()
+    refused = False
+    for index in range(20):
+        marks = marks.with_mark(Target.for_field(f"s{index}" + "x" * 40, "f" * 40), Kind.PORT)
+        try:
+            text = marks.to_json()
+        except ParseError as exc:
+            assert "more than 400 characters" in str(exc)
+            refused = True
+            break
+        assert len(text) <= 400
+        assert MarkSet.from_json(text) == marks
+    assert refused
+
+
+def test_astral_names_round_trip_or_are_refused(monkeypatch):
+    name = "\U0001F600" * 256  # each character becomes a 12-character surrogate pair escape in the JSON
+    marks = MarkSet().with_mark(Target.for_field(name, name), Kind.PORT)
+    assert MarkSet.from_json(marks.to_json()) == marks
+    monkeypatch.setattr(m, "MAX_JSON_LENGTH", 400)
+    with pytest.raises(ParseError):
+        marks.to_json()
+
+
+def test_json_bytes_are_capped_before_decoding(monkeypatch):
+    with pytest.raises(ParseError, match="exceed"):
+        MarkSet.from_json(b" " * (4 * m.MAX_JSON_LENGTH + 1))
+    marks = MarkSet().with_mark(PORT_FIELD, Kind.PORT).with_mark(CONSTANT, Kind.IPV4)
+    assert MarkSet.from_json(bytearray(marks.to_json().encode("utf-8"))) == marks
+    assert MarkSet.from_json(marks.to_json().encode("utf-8")) == marks
+    monkeypatch.setattr(m, "MAX_JSON_LENGTH", 10)
+    with pytest.raises(ParseError, match="exceed"):
+        MarkSet.from_json(b"\xff" * 41)  # rejected by size before it is decoded
+    with pytest.raises(ParseError, match="UTF-8"):
+        MarkSet.from_json(b"\xff" * 40)
 
 
 # --------------------------------------------------------------------------- registry

@@ -17,6 +17,7 @@ The first match wins; a ``host`` mark therefore switches a built-in rule off.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .checks import check_int, check_names, check_optional_int, check_str
@@ -24,7 +25,7 @@ from .errors import ParseError
 from .kinds import Kind
 from .marks import MarkSet
 
-__all__ = [
+__all__ = (
     "ALIASES_BY_CANONICAL",
     "BUILTIN_FIELD_RULES",
     "BUILTIN_TYPE_RULES",
@@ -40,7 +41,7 @@ __all__ = [
     "canonical_struct_names",
     "member_kind",
     "resolve_kind",
-]
+)
 
 
 #: The context classes below validate their fields when they are built (names
@@ -127,8 +128,8 @@ class ConstantContext:
         return bool(self.type_names) or self.field is not None or self.span is not None
 
 
-#: Typedef names whose values are stored in a fixed byte order.
-BUILTIN_TYPE_RULES: Mapping[str, Kind] = {
+#: Typedef names whose values are stored in a fixed byte order (read-only).
+BUILTIN_TYPE_RULES: Mapping[str, Kind] = MappingProxyType({
     "in_port_t": Kind.PORT,
     "in_addr_t": Kind.IPV4,
     "n_short": Kind.NET16,
@@ -149,10 +150,10 @@ BUILTIN_TYPE_RULES: Mapping[str, Kind] = {
     "le32_t": Kind.LE32,
     "rte_le16_t": Kind.LE16,
     "rte_le32_t": Kind.LE32,
-}
+})
 
-#: ``(structure, field)`` pairs that hold network-order values.
-BUILTIN_FIELD_RULES: Mapping[Tuple[str, str], Kind] = {
+#: ``(structure, field)`` pairs that hold network-order values (read-only).
+BUILTIN_FIELD_RULES: Mapping[Tuple[str, str], Kind] = MappingProxyType({
     # <netinet/in.h>, <ws2def.h>, <ws2ipdef.h>
     ("sockaddr_in", "sin_port"): Kind.PORT,
     ("sockaddr_in", "sin_addr"): Kind.IPV4,
@@ -216,10 +217,10 @@ BUILTIN_FIELD_RULES: Mapping[Tuple[str, str], Kind] = {
     ("arphdr", "ar_hrd"): Kind.NET16,
     ("arphdr", "ar_pro"): Kind.NET16,
     ("arphdr", "ar_op"): Kind.NET16,
-}
+})
 
-#: Other spellings of the structures above (Windows typedefs).
-STRUCT_ALIASES: Mapping[str, str] = {
+#: Other spellings of the structures above (Windows typedefs; read-only).
+STRUCT_ALIASES: Mapping[str, str] = MappingProxyType({
     "SOCKADDR_IN": "sockaddr_in",
     "SOCKADDR_IN6": "sockaddr_in6",
     "SOCKADDR_IN6_LH": "sockaddr_in6",
@@ -227,7 +228,7 @@ STRUCT_ALIASES: Mapping[str, str] = {
     "IN_ADDR": "in_addr",
     "IN6_ADDR": "in6_addr",
     "IP_MREQ": "ip_mreq",
-}
+})
 
 #: Address-family members, shown as ``AF_INET`` inside a wide store.
 FAMILY_FIELDS = frozenset({"sin_family", "sin6_family"})
@@ -354,7 +355,7 @@ def _aliases_by_canonical() -> Dict[str, List[str]]:
     return grouped
 
 
-#: Canonical structure name -> its aliases (for reports).
-ALIASES_BY_CANONICAL: Mapping[str, Tuple[str, ...]] = {
+#: Canonical structure name -> its aliases (for reports; read-only).
+ALIASES_BY_CANONICAL: Mapping[str, Tuple[str, ...]] = MappingProxyType({
     canonical: tuple(aliases) for canonical, aliases in _aliases_by_canonical().items()
-}
+})

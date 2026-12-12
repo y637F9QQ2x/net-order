@@ -13,8 +13,9 @@ can match.
 
 from __future__ import annotations
 
+import re
 import threading
-from typing import Any, Callable, Hashable, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Hashable, Iterable, List, Optional, Sequence, Set, Tuple
 
 import binaryninja
 from binaryninja import (
@@ -24,10 +25,21 @@ from binaryninja import (
     InstructionTextTokenType,
     NamedTypeReferenceClass,
     Settings,
+    SettingsScope,
+    StructureVariant,
 )
 
 from .core.byteorder import try_unsigned
-from .core.config import KEY_BUILTIN_RULES, KEY_ENABLED, KEY_PLAUSIBILITY, CachedValue, RenderOptions, options_from_values
+from .core.config import (
+    KEY_BUILTIN_RULES,
+    KEY_ENABLED,
+    KEY_PLAUSIBILITY,
+    LEGACY_KEYS,
+    SETTINGS,
+    CachedValue,
+    RenderOptions,
+    options_from_values,
+)
 from .core.engine import decide
 from .core.errors import ParseError
 from .core.formatting import ROLE_CLOSE, ROLE_INTEGER, ROLE_NAME, ROLE_OPEN, ROLE_OPERATOR, ROLE_STRING, ROLE_TEXT, Rendering
@@ -37,7 +49,9 @@ from .core.rules import ConstantContext, FieldRef, MemberInfo, StoreSpan, canoni
 from .core.sockaddr import MAX_DECODE_BYTES, describe_bytes, os_from_platform
 
 __all__ = [
+    "LEGACY_MARKS_KEY",
     "LOGGER_NAME",
+    "MARKS_BACKUP_KEY",
     "MARKS_KEY",
     "NetworkOrderRenderer",
     "OPTIONS",
@@ -47,27 +61,38 @@ __all__ = [
     "constant_context",
     "current_function",
     "describe_address",
+    "discard_unreadable_marks",
     "emit",
     "field_context",
     "functions_for_target",
+    "functions_for_targets",
     "host_is_big_endian",
     "load_marks",
     "log",
     "marks_for",
+    "migrate_settings",
     "on_view_ready",
     "read_options",
     "refresh_functions",
     "register_renderer",
     "render_constant",
     "save_marks",
+    "stored_marks_unreadable",
     "targets_at",
+    "type_exists",
     "type_names",
     "update_marks",
     "view_key",
 ]
 
 LOGGER_NAME = "Network Order"
-MARKS_KEY = "netOrder.marks"
+#: Metadata key of the marks: the versioned JSON document of :meth:`MarkSet.to_json`.
+MARKS_KEY = "net_order.state"
+#: Where the first release stored the same document.  It is read while :data:`MARKS_KEY` is absent
+#: and removed when the marks are next saved, so marks made with that release carry over on upgrade.
+LEGACY_MARKS_KEY = "netOrder.marks"
+#: Where :func:`discard_unreadable_marks` keeps a copy of stored marks it removes.
+MARKS_BACKUP_KEY = MARKS_KEY + ".corrupt"
 RENDERER_NAME = "NetworkOrderConstants"
 #: Most targets offered by the mark dialog for one line.
 MAX_TARGETS = 32
@@ -91,6 +116,12 @@ _FunctionType = binaryninja.FunctionType
 _IntegerType = binaryninja.IntegerType
 _EnumerationType = binaryninja.EnumerationType
 _TYPEDEF = NamedTypeReferenceClass.TypedefNamedTypeClass
+_UNION = StructureVariant.UnionStructureType
+#: Names compilers and loaders give to anonymous aggregates (``anonymous_struct_12``, ``__anon_union_0x10``).
+_ANONYMOUS_NAME = re.compile(
+    r"(?:__)?(?:anonymous|unnamed|anon)(?:[_-](?:struct|union|class|enum|type|tag))?(?:[_-]?(?:0x)?[0-9a-f]+)?",
+    re.IGNORECASE,
+)
 
 _TOKEN_TYPES = {
     ROLE_NAME: InstructionTextTokenType.TextToken,
@@ -154,6 +185,43 @@ def read_options() -> RenderOptions:
 OPTIONS = CachedValue(read_options, ttl=1.0)
 
 
+def migrate_settings() -> List[str]:
+    """Carry user values stored under the keys of the first release (``netOrder.*``) over to the current keys.
+
+    Run right after the settings are registered.  Binary Ninja carries such a
+    value over by itself, because every setting lists its old key under
+    ``"aliases"``; this also covers an old key that is still registered (an
+    older copy of the plugin loaded in the same session).  A current key that
+    already holds a user value is never touched and the old value is left in
+    place, so running this again changes nothing and an older copy keeps its
+    settings.  Returns the current keys that received a value; never raises.
+    """
+    try:
+        settings = Settings()
+    except Exception:  # pragma: no cover - defensive: settings backend unavailable
+        return []
+    user = SettingsScope.SettingsUserScope
+    types = {key: properties["type"] for key, properties in SETTINGS}
+    migrated: List[str] = []
+    for key, legacy in LEGACY_KEYS:
+        boolean = types[key] == "boolean"
+        try:
+            get = settings.get_bool_with_scope if boolean else settings.get_string_with_scope
+            if not settings.contains(key) or not settings.contains(legacy):
+                continue
+            if get(key)[1] == user:
+                continue  # the user already has a value under the current key (or it was carried over)
+            value, scope = get(legacy)
+            if scope != user or not isinstance(value, bool if boolean else str):
+                continue
+            stored = (settings.set_bool if boolean else settings.set_string)(key, value, None, user)
+            if stored:
+                migrated.append(key)
+        except Exception:
+            continue
+    return migrated
+
+
 # ---------------------------------------------------------------------------
 # marks
 # ---------------------------------------------------------------------------
@@ -166,21 +234,91 @@ def view_key(bv: Any) -> Hashable:
         return ("object", id(bv))
 
 
+def _stored_marks(bv: Any) -> Optional[Tuple[str, Any]]:
+    """``(key, value)`` of the stored marks document, or None when there is none.
+
+    :data:`MARKS_KEY` wins; the first release's key (:data:`LEGACY_MARKS_KEY`)
+    is read only while the current key is absent.  A failure to query the
+    metadata other than "no such key" propagates.
+    """
+    for key in (MARKS_KEY, LEGACY_MARKS_KEY):
+        try:
+            return key, bv.query_metadata(key)
+        except KeyError:
+            continue
+    return None
+
+
+def _remove_metadata(bv: Any, key: str) -> None:
+    try:
+        bv.remove_metadata(key)
+    except KeyError:
+        pass
+
+
 def _read_marks(bv: Any, strict: bool) -> MarkSet:
     try:
-        raw = bv.query_metadata(MARKS_KEY)
-    except KeyError:
-        return MarkSet()
+        stored = _stored_marks(bv)
     except Exception as exc:
         if strict:
             raise RuntimeError(f"could not read the stored marks, so nothing was changed: {exc}") from exc
         log("warn", f"could not read stored marks: {exc}")
         return MarkSet()
+    if stored is None:
+        return MarkSet()
     try:
-        return MarkSet.from_json(raw)
+        return MarkSet.from_json(stored[1])
     except ParseError as exc:
+        if strict:
+            raise RuntimeError(
+                f"the stored marks cannot be read ({exc}), so nothing was changed; if a newer version of this "
+                f"plugin wrote them, update it, otherwise 'Clear all marks' discards them (a copy is kept under "
+                f"{MARKS_BACKUP_KEY})"
+            ) from exc
         log("warn", f"ignoring unreadable stored marks: {exc}")
         return MarkSet()
+
+
+def stored_marks_unreadable(bv: Any) -> Optional[str]:
+    """Why the marks stored in ``bv`` cannot be parsed, or None when there are none or they parse.
+
+    A failure to query the metadata itself (other than "no marks stored")
+    propagates, so a caller never mistakes a transient read error for marks
+    that can be discarded.
+    """
+    stored = _stored_marks(bv)
+    if stored is None:
+        return None
+    try:
+        MarkSet.from_json(stored[1])
+    except ParseError as exc:
+        return str(exc)
+    return None
+
+
+def discard_unreadable_marks(bv: Any) -> bool:
+    """Remove stored marks that cannot be parsed, keeping a copy under :data:`MARKS_BACKUP_KEY`.
+
+    The stored value is read again under the marks lock; nothing happens (and
+    False is returned) when there is none or it parses after all.  The copy is
+    stored before the original is removed, so a failure leaves the original.
+    Afterwards the renderer sees whatever is still stored (normally nothing).
+    """
+    with _MARKS_LOCK:
+        stored = _stored_marks(bv)
+        if stored is None:
+            return False
+        key, raw = stored
+        try:
+            MarkSet.from_json(raw)
+        except ParseError:
+            pass
+        else:
+            return False
+        bv.store_metadata(MARKS_BACKUP_KEY, raw)
+        _remove_metadata(bv, key)
+        REGISTRY.set(view_key(bv), load_marks(bv))
+    return True
 
 
 def load_marks(bv: Any) -> MarkSet:
@@ -189,14 +327,17 @@ def load_marks(bv: Any) -> MarkSet:
 
 
 def save_marks(bv: Any, marks: MarkSet) -> None:
-    """Store ``marks`` in ``bv`` (removing the metadata entry when there are none)."""
+    """Store ``marks`` in ``bv`` under :data:`MARKS_KEY` (removing the entry when there are none).
+
+    The first release's entry (:data:`LEGACY_MARKS_KEY`) is removed after the
+    marks are stored, which completes their move to the current key and keeps
+    marks that were cleared from coming back from the old entry.
+    """
     if marks:
         bv.store_metadata(MARKS_KEY, marks.to_json())
-        return
-    try:
-        bv.remove_metadata(MARKS_KEY)
-    except KeyError:
-        pass
+    else:
+        _remove_metadata(bv, MARKS_KEY)
+    _remove_metadata(bv, LEGACY_MARKS_KEY)
 
 
 def marks_for(bv: Any) -> MarkSet:
@@ -216,9 +357,11 @@ def marks_for(bv: Any) -> MarkSet:
 def update_marks(bv: Any, change: Callable[[MarkSet], MarkSet]) -> MarkSet:
     """Apply ``change`` to the stored marks of ``bv``, save them and publish them to the renderer.
 
-    The stored marks are read again first.  When they cannot be read at all
-    (an error other than "no marks stored"), RuntimeError is raised and nothing
-    is saved, so a transient read failure cannot overwrite the user's marks.
+    The stored marks are read again first.  When they cannot be read (an error
+    other than "no marks stored") or cannot be parsed (corrupt, too large, or
+    written by a newer version), RuntimeError is raised and nothing is saved,
+    so neither a transient read failure nor an unknown format can overwrite
+    the user's marks.  :func:`discard_unreadable_marks` removes such marks.
     """
     with _MARKS_LOCK:
         updated = change(_read_marks(bv, strict=True))
@@ -353,8 +496,9 @@ def _width_of(t: Any) -> int:
 
 
 def _is_anonymous(name: str) -> bool:
-    lowered = name.lower()
-    return not name or "anonymous" in lowered or name.startswith(("$", "__anon", "<"))
+    """Whether ``name`` is one generated for an anonymous aggregate, not a real name such as ``AnonymousPipeInfo``."""
+    return (not name or name.startswith(("$", "<", "__anon", "__unnamed"))
+            or _ANONYMOUS_NAME.fullmatch(name) is not None)
 
 
 def _named(names: Tuple[str, ...]) -> Tuple[str, ...]:
@@ -415,25 +559,53 @@ def _aggregate(field_expr: Any, view: Any, depth: int = 0) -> Tuple[Tuple[str, .
     return named, struct
 
 
-def _member(struct: Any, offset: int, member_index: Optional[int]) -> Tuple[Any, Optional[Sequence[Any]]]:
-    """The member an access at ``offset`` reaches: by index when the index agrees with the offset.
+def _is_union(struct: Any) -> bool:
+    """Whether ``struct`` is a union; an unreadable variant counts as one (it keeps the exact index lookup)."""
+    try:
+        return struct.type == _UNION
+    except Exception:
+        return True
 
-    The index is the only way to tell union members apart (they all start at
-    0, and ``member_at_offset`` refuses to choose); checking the offset guards
-    against an index that counts members this structure does not list itself.
+
+def _members_of(struct: Any) -> Optional[Sequence[Any]]:
+    try:
+        return struct.members
+    except Exception:
+        return None
+
+
+def _indexed_member(members: Optional[Sequence[Any]], offset: int, member_index: int) -> Any:
+    if members is not None and 0 <= member_index < len(members) and members[member_index].offset == offset:
+        return members[member_index]
+    return None
+
+
+def _member(struct: Any, offset: int, member_index: Optional[int]) -> Tuple[Any, Optional[Sequence[Any]]]:
+    """The member an access at ``offset`` reaches, and the member list when it had to be fetched.
+
+    Listing the members builds a Python object for every member on each call,
+    so a structure is asked for the member at ``offset`` (one core call)
+    first.  A union is the exception: its members all start at 0 and
+    ``member_at_offset`` cannot tell them apart, so there the index is used
+    when it agrees with the offset (checking the offset guards against an
+    index that counts members this structure does not list itself).  The
+    member list is the last resort when ``member_at_offset`` finds nothing.
     """
     members: Optional[Sequence[Any]] = None
-    if member_index is not None:
-        try:
-            members = struct.members
-        except Exception:
-            members = None
-        if members is not None and 0 <= member_index < len(members) and members[member_index].offset == offset:
-            return members[member_index], members
+    listed = False
+    if member_index is not None and _is_union(struct):
+        members, listed = _members_of(struct), True
+        found = _indexed_member(members, offset, member_index)
+        if found is not None:
+            return found, members
     try:
-        return struct.member_at_offset(offset), members
+        member = struct.member_at_offset(offset)
     except Exception:
-        return None, members
+        member = None
+    if member is None and member_index is not None and not listed:
+        members = _members_of(struct)
+        member = _indexed_member(members, offset, member_index)
+    return member, members
 
 
 def _field_in(names: Tuple[str, ...], struct: Any, offset: int, member_index: Optional[int], width: int,
@@ -794,22 +966,105 @@ def current_function(instr: Any) -> Any:
         return None
 
 
+def type_exists(bv: Any, name: str) -> bool:
+    """Whether ``bv`` defines a type called ``name`` (False when the lookup fails)."""
+    try:
+        return bv.get_type_by_name(name) is not None
+    except Exception:
+        return False
+
+
+def _type_query(target: Target) -> Optional[str]:
+    """The type name whose code references a mark on ``target`` affects (None for constants and ``*``)."""
+    name = target.struct if target.scope == SCOPE_FIELD else target.name
+    if not name or name == WILDCARD:
+        return None
+    return name
+
+
 def functions_for_target(bv: Any, target: Target, limit: int = MAX_REFRESH) -> List[Any]:
-    """Functions whose rendering a mark on ``target`` may change (best effort, at most ``limit``)."""
+    """Functions whose rendering a mark on ``target`` may change (best effort, at most ``limit`` distinct ones).
+
+    At most ``limit * 8`` code references are read, and reading stops as soon
+    as ``limit`` distinct functions were found.
+    """
     try:
         if target.scope == SCOPE_ADDRESS:
             return list(bv.get_functions_containing(target.address))[:limit]
-        name = target.struct if target.scope == SCOPE_FIELD else target.name
-        if not name or name == WILDCARD:
+        name = _type_query(target)
+        if name is None or limit <= 0:
             return []
         functions: List[Any] = []
-        for reference in bv.get_code_refs_for_type(name, max_items=limit * 8):
-            if reference.function is not None:
-                functions.append(reference.function)
+        seen: Set[Any] = set()
+        references = bv.get_code_refs_for_type(name, max_items=limit * 8)
+        try:
+            for reference in references:
+                function = reference.function
+                if function is None:
+                    continue
+                try:
+                    start = function.start
+                except Exception:
+                    continue
+                if start in seen:
+                    continue
+                seen.add(start)
+                functions.append(function)
+                if len(functions) >= limit:
+                    break
+        finally:
+            close = getattr(references, "close", None)
+            if callable(close):
+                close()  # frees the core's reference list now instead of at garbage collection
         return functions
     except Exception as exc:
         log("debug", f"could not list functions using {target.label}: {exc}")
         return []
+
+
+def _add_function(found: Dict[Any, Any], function: Any) -> None:
+    if function is None:
+        return
+    try:
+        start = function.start
+    except Exception:
+        return
+    found.setdefault(start, function)
+
+
+def functions_for_targets(bv: Any, targets: Iterable[Target], extra: Iterable[Any] = (), limit: int = MAX_REFRESH,
+                          max_queries: int = MAX_REFRESH * 4) -> List[Any]:
+    """Distinct functions whose rendering a change of the marks on ``targets`` may change.
+
+    ``extra`` functions (the one at the cursor) come first.  Each type or
+    structure name and each constant address is queried once, at most
+    ``max_queries`` queries run, and collecting stops at ``limit`` functions,
+    so clearing thousands of marks stays bounded on the user interface thread.
+    """
+    found: Dict[Any, Any] = {}
+    for function in extra:
+        if len(found) >= limit:
+            break
+        _add_function(found, function)
+    queried: Set[Any] = set()
+    for target in targets:
+        if len(found) >= limit or len(queried) >= max_queries:
+            break
+        if target.scope == SCOPE_ADDRESS:
+            key: Any = (SCOPE_ADDRESS, target.address)
+        else:
+            name = _type_query(target)
+            if name is None:
+                continue
+            key = ("type", name)
+        if key in queried:
+            continue
+        queried.add(key)
+        for function in functions_for_target(bv, target, limit):
+            if len(found) >= limit:
+                break
+            _add_function(found, function)
+    return list(found.values())
 
 
 def refresh_functions(functions: Iterable[Any], limit: int = MAX_REFRESH) -> int:

@@ -29,6 +29,22 @@ def test_settings_schema():
     assert dict(c.SETTINGS)[c.KEY_BUILTIN_RULES]["default"] is True
 
 
+def test_keys_follow_the_package_name_and_alias_the_keys_of_the_first_release():
+    assert c.SETTINGS_GROUP == "net_order"
+    assert (c.KEY_ENABLED, c.KEY_BUILTIN_RULES, c.KEY_PLAUSIBILITY) == (
+        "net_order.enabled", "net_order.builtinRules", "net_order.plausibility")
+    assert c.LEGACY_SETTINGS_GROUP == "netOrder"
+    assert c.LEGACY_KEYS == (
+        ("net_order.enabled", "netOrder.enabled"),
+        ("net_order.builtinRules", "netOrder.builtinRules"),
+        ("net_order.plausibility", "netOrder.plausibility"),
+    )
+    assert [key for key, _ in c.LEGACY_KEYS] == [key for key, _ in c.SETTINGS]
+    for (key, legacy), (_, properties) in zip(c.LEGACY_KEYS, c.SETTINGS):
+        assert properties["aliases"] == [legacy], key
+        assert legacy.startswith(c.LEGACY_SETTINGS_GROUP + ".") and legacy.split(".", 1)[1] == key.split(".", 1)[1]
+
+
 def test_defaults_without_values():
     assert c.options_from_values({}) == (RenderOptions(), ())
     assert RenderOptions() == RenderOptions(True, True, Plausibility.NORMAL)

@@ -7,9 +7,18 @@ import pytest
 
 from net_order import bn_adapter as adapter
 from net_order import plugin
-from net_order.core import Kind, MarkSet, Target
+from net_order.core import Kind, MarkSet, ParseError, Target
 from net_order.core import marks as core_marks
-from netviews import U16, U32, const, field, socket_view, var
+from netviews import U16, U32, const, field, socket_view, var, windows_in_addr
+
+#: Stored marks this version cannot parse: a newer format, corrupt JSON, a wrong type and an oversize document.
+UNPARSEABLE_MARKS = [
+    '{"version": 2, "types": [{"name": "a", "kind": "port"}]}',
+    "{broken",
+    42,
+    " " * (core_marks.MAX_JSON_LENGTH + 1),
+]
+UNPARSEABLE_IDS = ["newer-version", "corrupt-json", "not-a-string", "oversize"]
 
 
 def render_text(instr, value=None, precedence=1):
@@ -227,6 +236,121 @@ def test_commands_report_a_failed_read_and_keep_the_marks(monkeypatch):
     assert any("could not read the stored marks" in text for lvl, text, _ in bn.LOG if lvl == "error")
 
 
+@pytest.mark.parametrize("raw", UNPARSEABLE_MARKS, ids=UNPARSEABLE_IDS)
+def test_update_marks_never_overwrites_unparseable_stored_marks(raw):
+    bv, _, _ = socket_view()
+    bv.metadata[adapter.MARKS_KEY] = raw
+    assert adapter.marks_for(bv) == MarkSet()  # the renderer's read path ignores them with a warning
+    published = adapter.REGISTRY.get(adapter.view_key(bv))
+    before = dict(bv.metadata)
+    for change in (lambda marks: marks.with_mark(Target.for_type("c"), Kind.PORT),
+                   lambda marks: marks.without(Target.for_type("a")),
+                   lambda marks: MarkSet()):
+        with pytest.raises(RuntimeError, match="nothing was changed"):
+            adapter.update_marks(bv, change)
+        assert bv.metadata == before
+        assert adapter.REGISTRY.get(adapter.view_key(bv)) is published
+    assert adapter.stored_marks_unreadable(bv)
+
+
+def test_commands_keep_unparseable_marks(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin._register_settings()
+    bv, func, t = socket_view()
+    raw = UNPARSEABLE_MARKS[0]
+    bv.metadata[adapter.MARKS_KEY] = raw
+    before = dict(bv.metadata)
+    bn.queue_response("form", ["my_port_t", 0])
+    assert plugin._safe(plugin.cmd_mark_by_name)(bv) is None
+    statement = bn.HighLevelILAssign(func.hlil, field(func.hlil, var(func.hlil, "x", t.sockaddr_in), 2, 1,
+                                                      t.in_port_t, size=2), const(func.hlil, 0xBB01, 2))
+    bn.queue_response("form", [0, 0])
+    assert plugin._safe(plugin.cmd_mark_at_cursor)(bv, statement) is None
+    assert bv.metadata == before
+    errors = [text for lvl, text, _ in bn.LOG if lvl == "error"]
+    refused = [text for text in errors if "stored marks cannot be read" in text and "nothing was changed" in text]
+    assert len(refused) == 2
+    assert any("unsupported marks format version 2" in text for text in errors)
+
+
+@pytest.mark.parametrize("raw", UNPARSEABLE_MARKS, ids=UNPARSEABLE_IDS)
+def test_clear_all_discards_unparseable_marks_with_a_backup(raw):
+    bv, _, _ = socket_view()
+    bv.metadata[adapter.MARKS_KEY] = raw
+    assert plugin.cmd_clear_marks(bv) == 0
+    assert adapter.MARKS_KEY not in bv.metadata
+    assert adapter.MARKS_BACKUP_KEY == adapter.MARKS_KEY + ".corrupt"
+    assert bv.metadata[adapter.MARKS_KEY + ".corrupt"] == raw
+    assert adapter.marks_for(bv) == MarkSet()
+    assert any("discarded the unreadable stored marks" in text for lvl, text, _ in bn.LOG if lvl == "info")
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("a"), Kind.PORT))  # marking works again
+    assert adapter.load_marks(bv) == MarkSet().with_mark(Target.for_type("a"), Kind.PORT)
+    assert bv.metadata[adapter.MARKS_BACKUP_KEY] == raw
+
+
+def test_clear_all_asks_before_discarding_unparseable_marks():
+    bv, _, _ = socket_view()
+    raw = "{broken"
+    bv.metadata[adapter.MARKS_KEY] = raw
+    bn.UI_ENABLED = True
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.NoButton)
+    assert plugin.cmd_clear_marks(bv) == 0
+    assert bv.metadata == {adapter.MARKS_KEY: raw}
+    title, text, buttons, icon = bn.MESSAGES[-1]
+    assert text.startswith("The stored marks cannot be read (marks are not valid JSON")
+    assert "Discard them? A copy is kept under net_order.state.corrupt." in text
+    assert buttons == bn.MessageBoxButtonSet.YesNoButtonSet and icon == bn.MessageBoxIcon.QuestionIcon
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.YesButton)
+    assert plugin.cmd_clear_marks(bv) == 0
+    assert bv.metadata == {adapter.MARKS_BACKUP_KEY: raw}
+
+
+def test_discarding_leaves_readable_missing_or_unreachable_marks_alone():
+    bv, _, _ = socket_view()
+    assert adapter.stored_marks_unreadable(bv) is None
+    assert adapter.discard_unreadable_marks(bv) is False
+    assert plugin.cmd_clear_marks(bv) == 0
+    assert any("This binary has no marks" in text for lvl, text, _ in bn.LOG if lvl == "info")
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("a"), Kind.PORT))
+    before = dict(bv.metadata)
+    assert adapter.stored_marks_unreadable(bv) is None
+    assert adapter.discard_unreadable_marks(bv) is False
+    assert bv.metadata == before
+    bv.metadata[adapter.MARKS_KEY] = "{broken"
+    bv.store_error = RuntimeError("read-only database")
+    with pytest.raises(RuntimeError, match="read-only"):
+        adapter.discard_unreadable_marks(bv)  # the copy could not be kept, so the original stays
+    assert bv.metadata[adapter.MARKS_KEY] == "{broken" and adapter.MARKS_BACKUP_KEY not in bv.metadata
+    bv.store_error = None
+    bv.metadata_error = RuntimeError("database locked")
+    with pytest.raises(RuntimeError, match="database locked"):
+        adapter.stored_marks_unreadable(bv)  # a failed read is not mistaken for discardable marks
+    adapter.REGISTRY.set(adapter.view_key(bv), MarkSet())
+    assert plugin._safe(plugin.cmd_clear_marks)(bv) is None
+    assert bv.metadata[adapter.MARKS_KEY] == "{broken"
+
+
+def test_marks_too_large_to_store_are_refused_cleanly(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin._register_settings()
+    monkeypatch.setattr(core_marks, "MAX_JSON_LENGTH", 400)
+    bv, _, _ = socket_view()
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("a"), Kind.PORT))
+    published = adapter.REGISTRY.get(adapter.view_key(bv))
+    before = dict(bv.metadata)
+    long_field = Target.for_field("s" * 256, "f" * 256)
+    with pytest.raises(ParseError, match="more than 400 characters"):
+        adapter.update_marks(bv, lambda marks: marks.with_mark(long_field, Kind.PORT))
+    assert bv.metadata == before
+    assert adapter.REGISTRY.get(adapter.view_key(bv)) is published
+    bn.queue_response("form", ["s" * 256 + "." + "f" * 256, 0])
+    assert plugin.cmd_mark_by_name(bv) is None
+    assert any(text.startswith("Cannot mark") and "more than 400 characters" in text
+               for lvl, text, _ in bn.LOG if lvl == "error")
+    assert bv.metadata == before
+    assert MarkSet.from_json(bv.metadata[adapter.MARKS_KEY]) == published
+
+
 def test_the_mark_limit_is_reported_cleanly(monkeypatch):
     monkeypatch.setattr(plugin, "_REGISTERED", False)
     plugin._register_settings()
@@ -258,6 +382,42 @@ def test_malformed_members_degrade_to_no_field():
     assert context.field is None
     assert render_text(c) is None
     assert any("reading the IL around a constant failed" in text for lvl, text, _ in bn.LOG if lvl == "warn")
+
+
+def test_field_constants_do_not_list_all_members():
+    # Real StructureType.members builds a Python object for every member on each read; the renderer runs
+    # for every constant on screen, so a plain structure is resolved through member_at_offset instead.
+    bv, func, _ = socket_view()
+    h = func.hlil
+    big_struct = bn.StructureType([bn.StructureMember(U16, f"m{index}", 2 * index) for index in range(5000)])
+    big_struct.fail_members = True
+    big = bv.define_named_type("big", big_struct)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_field("big", "m4999"), Kind.PORT))
+    c = assign_to_field(h, big, 2 * 4999, 2, 0xBB01, member_index=4999)
+    assert render_text(c) == "htons(443)"
+    statement = bn.HighLevelILAssign(h, field(h, var(h, "y", big), 2 * 17, 17, None, size=2), const(h, 0xBB01, 2))
+    assert adapter.targets_at(statement)[0] == Target.for_field("big", "m17", 2)
+    assert big_struct.members_reads == 0  # resolved without listing the members
+
+
+def test_union_members_are_still_told_apart_by_index():
+    bv, func, _ = socket_view(platform="windows-x86_64")
+    h = func.hlil
+    in_addr = windows_in_addr(bv)
+    union_type = bv.get_type_by_id("id:win_in_addr").members[0].type
+    assert union_type.type == bn.StructureVariant.UnionStructureType
+
+    def s_addr_store(address):
+        c = const(h, 0x0500000A, 4, address)
+        s_un = field(h, var(h, "a", in_addr), 0, 0, union_type)
+        bn.HighLevelILAssign(h, field(h, s_un, 0, 1, U32), c, address=address)
+        return c
+
+    assert render_text(s_addr_store(0x401010)) == 'inet_addr("10.0.0.5")'
+    assert union_type.members_reads >= 1  # the index picked S_addr, not S_un_b, out of the union
+    union_type.fail_members = True
+    assert render_text(s_addr_store(0x401020)) is None  # without the member list S_addr cannot be chosen
+    assert not [text for lvl, text, _ in bn.LOG if lvl == "warn"]
 
 
 @pytest.mark.parametrize("value", [None, "0xbb01", 1.5, [1], 1 << 80, -(1 << 80)])

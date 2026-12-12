@@ -5,7 +5,7 @@ import pytest
 
 from net_order import bn_adapter as adapter
 from net_order.core import Kind, MarkSet, Plausibility, Target
-from net_order.core.config import KEY_BUILTIN_RULES, KEY_ENABLED, KEY_PLAUSIBILITY, SETTINGS, SETTINGS_GROUP
+from net_order.core.config import KEY_BUILTIN_RULES, KEY_ENABLED, KEY_PLAUSIBILITY, LEGACY_KEYS, SETTINGS, SETTINGS_GROUP
 from net_order.core.formatting import Piece, Rendering, render, render_composite
 from net_order.core.formatting import MemberSlot
 from netviews import const, field, socket_view, var, windows_in_addr
@@ -140,6 +140,148 @@ def test_update_marks_reads_saves_and_publishes():
     assert adapter.MARKS_KEY not in bv.metadata
 
 
+def test_metadata_keys_follow_the_package_name():
+    assert adapter.MARKS_KEY == "net_order.state"
+    assert adapter.LEGACY_MARKS_KEY == "netOrder.marks"  # where the first release stored the same document
+    assert adapter.MARKS_BACKUP_KEY == "net_order.state.corrupt"
+
+
+def test_marks_of_the_first_release_are_read_and_moved_on_the_next_save():
+    bv, _, _ = socket_view()
+    old = MarkSet().with_mark(Target.for_field("my_config", "c2_port"), Kind.PORT)
+    bv.metadata[adapter.LEGACY_MARKS_KEY] = old.to_json()
+    assert adapter.load_marks(bv) == old
+    assert adapter.marks_for(bv) == old
+    assert adapter.stored_marks_unreadable(bv) is None
+    adapter.on_view_ready(bv)
+    assert bv.metadata == {adapter.LEGACY_MARKS_KEY: old.to_json()}  # opening a database writes nothing
+    added = Target.for_type("my_port_t")
+    updated = adapter.update_marks(bv, lambda marks: marks.with_mark(added, Kind.PORT))
+    assert updated == old.with_mark(added, Kind.PORT)
+    assert bv.metadata == {adapter.MARKS_KEY: updated.to_json()}  # moved, and the old entry is gone
+    assert adapter.load_marks(bv) == updated
+
+
+def test_the_current_key_wins_and_cleared_marks_do_not_come_back_from_the_old_key():
+    bv, _, _ = socket_view()
+    old = MarkSet().with_mark(Target.for_type("old_t"), Kind.PORT)
+    new = MarkSet().with_mark(Target.for_type("new_t"), Kind.IPV4)
+    bv.metadata[adapter.LEGACY_MARKS_KEY] = old.to_json()
+    bv.metadata[adapter.MARKS_KEY] = new.to_json()
+    assert adapter.load_marks(bv) == new
+    assert adapter.update_marks(bv, lambda _current: MarkSet()) == MarkSet()
+    assert bv.metadata == {}
+    assert adapter.load_marks(bv) == MarkSet()
+
+
+def test_saving_keeps_the_old_entry_when_the_new_one_cannot_be_stored():
+    bv, _, _ = socket_view()
+    old = MarkSet().with_mark(Target.for_type("old_t"), Kind.PORT)
+    bv.metadata[adapter.LEGACY_MARKS_KEY] = old.to_json()
+    bv.store_error = RuntimeError("read-only database")
+    with pytest.raises(RuntimeError, match="read-only"):
+        adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("t"), Kind.PORT))
+    assert bv.metadata == {adapter.LEGACY_MARKS_KEY: old.to_json()}
+
+
+def test_unreadable_marks_of_the_first_release_are_kept_until_discarded():
+    bv, _, _ = socket_view()
+    bv.metadata[adapter.LEGACY_MARKS_KEY] = "{broken"
+    assert adapter.load_marks(bv) == MarkSet()
+    with pytest.raises(RuntimeError, match="nothing was changed"):
+        adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("t"), Kind.PORT))
+    assert bv.metadata == {adapter.LEGACY_MARKS_KEY: "{broken"}
+    assert "not valid JSON" in adapter.stored_marks_unreadable(bv)
+    assert adapter.discard_unreadable_marks(bv) is True
+    assert bv.metadata == {adapter.MARKS_BACKUP_KEY: "{broken"}
+    assert adapter.marks_for(bv) == MarkSet()
+
+
+def test_discarding_the_current_entry_exposes_readable_marks_of_the_old_key():
+    bv, _, _ = socket_view()
+    old = MarkSet().with_mark(Target.for_type("old_t"), Kind.PORT)
+    bv.metadata[adapter.LEGACY_MARKS_KEY] = old.to_json()
+    bv.metadata[adapter.MARKS_KEY] = "{broken"
+    assert adapter.discard_unreadable_marks(bv) is True
+    assert bv.metadata == {adapter.LEGACY_MARKS_KEY: old.to_json(), adapter.MARKS_BACKUP_KEY: "{broken"}
+    assert adapter.REGISTRY.get(adapter.view_key(bv)) == old  # the renderer sees what is stored now
+
+
+def test_a_failed_read_of_the_old_key_is_reported_not_ignored():
+    bv, _, _ = socket_view()
+
+    def query(key):
+        if key == adapter.LEGACY_MARKS_KEY:
+            raise RuntimeError("database locked")
+        raise KeyError(key)
+
+    bv.query_metadata = query
+    with pytest.raises(RuntimeError, match="database locked"):
+        adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("t"), Kind.PORT))
+    assert bv.metadata == {}
+    assert adapter.load_marks(bv) == MarkSet()
+    assert any("database locked" in text for text in logged("warn"))
+
+
+# --------------------------------------------------------------------------- settings of the first release
+
+
+def _register_legacy_settings():
+    """What an older copy of the plugin (the first release) registers in the same session."""
+    import json
+
+    settings = bn.Settings()
+    settings.register_group("netOrder", "Network Order Constants")
+    for (_, legacy), (_, properties) in zip(LEGACY_KEYS, SETTINGS):
+        old = {name: value for name, value in properties.items() if name != "aliases"}
+        assert settings.register_setting(legacy, json.dumps(old))
+
+
+def test_binary_ninja_carries_values_of_the_old_keys_over_through_the_aliases():
+    bn.Settings.values.update({"netOrder.enabled": False, "netOrder.builtinRules": False,
+                               "netOrder.plausibility": "strict"})
+    register_settings()
+    options = adapter.read_options()
+    assert (options.enabled, options.builtin_rules, options.plausibility) == (False, False, Plausibility.STRICT)
+    assert adapter.migrate_settings() == []  # nothing left to do
+
+
+def test_migrate_settings_copies_user_values_of_registered_old_keys():
+    bn.Settings.honor_aliases = False
+    _register_legacy_settings()
+    bn.Settings.values.update({"netOrder.enabled": False, "netOrder.plausibility": "off"})
+    register_settings()
+    assert adapter.read_options() == adapter.RenderOptions()  # not carried over by the (simulated) core
+    assert adapter.migrate_settings() == [KEY_ENABLED, KEY_PLAUSIBILITY]
+    options = adapter.read_options()
+    assert (options.enabled, options.builtin_rules, options.plausibility) == (False, True, Plausibility.OFF)
+    # the old values stay, so an older copy keeps its settings; a second run changes nothing
+    assert bn.Settings.values["netOrder.enabled"] is False and bn.Settings.values["netOrder.plausibility"] == "off"
+    assert adapter.migrate_settings() == []
+
+
+def test_migrate_settings_never_overwrites_a_value_of_the_new_key():
+    bn.Settings.honor_aliases = False
+    _register_legacy_settings()
+    register_settings()
+    bn.Settings.values.update({"netOrder.enabled": False, KEY_ENABLED: True})
+    assert adapter.migrate_settings() == []  # and old keys without a user value have nothing to carry over
+    assert bn.Settings.values[KEY_ENABLED] is True
+    assert KEY_BUILTIN_RULES not in bn.Settings.values and KEY_PLAUSIBILITY not in bn.Settings.values
+
+
+def test_migrate_settings_skips_unregistered_keys_and_never_raises():
+    assert adapter.migrate_settings() == []  # nothing registered at all
+    register_settings()
+    # Binary Ninja 6.0 answers contains() for an alias key, which then names the new setting: nothing to copy
+    assert bn.Settings().contains("netOrder.enabled")
+    assert adapter.migrate_settings() == [] and KEY_ENABLED not in bn.Settings.values
+    _register_legacy_settings()
+    bn.Settings.values["netOrder.enabled"] = False
+    bn.Settings.fail_reads = True
+    assert adapter.migrate_settings() == []
+
+
 def test_on_view_ready_loads_stored_marks(monkeypatch):
     bv, _, _ = socket_view()
     marks = MarkSet().with_mark(Target.for_constant(0x401010, 0xBB01, 2), Kind.PORT)
@@ -253,6 +395,32 @@ def test_anonymous_aggregate_without_a_named_parent():
     bn.HighLevelILAssign(h, field(h, var(h, "x", anonymous), 0, 0, None, size=2), c)
     context = adapter.constant_context(c, c.expr_type, 2)
     assert context.field.struct_names == () and context.field.field_name == "port"
+
+
+@pytest.mark.parametrize("name", ["AnonymousPipeInfo", "anonymous_login_cfg", "my_anonymous_cfg"])
+def test_real_names_that_mention_anonymous_are_kept(name):
+    assert adapter._named((name,)) == (name,)
+
+
+@pytest.mark.parametrize("name", ["", "$S1", "<anonymous>", "<unnamed-tag>", "__anonymous_struct_3",
+                                  "__anon_union_0x10", "__unnamed", "anonymous", "anonymous_struct_12"])
+def test_generated_anonymous_names_are_dropped(name):
+    assert adapter._named((name,)) == ()
+
+
+def test_a_structure_named_like_anonymous_can_be_marked():
+    bv, func, _ = socket_view()
+    h = func.hlil
+    pipe = bv.define_named_type("AnonymousPipeInfo", bn.StructureType([
+        bn.StructureMember(bn.IntegerType(2), "handle", 0),
+        bn.StructureMember(bn.IntegerType(2), "port", 2),
+    ]))
+    statement = bn.HighLevelILAssign(h, field(h, var(h, "p", pipe), 2, 1, None, size=2), const(h, 0xBB01, 2))
+    targets = adapter.targets_at(statement)
+    assert targets[0] == Target.for_field("AnonymousPipeInfo", "port", 2)
+    assert render_text(statement.src) is None  # no rule yet
+    adapter.update_marks(bv, lambda marks: marks.with_mark(targets[0], Kind.PORT))
+    assert render_text(statement.src) == "htons(443)"
 
 
 def test_context_of_an_array_element_in_in6_addr():
@@ -780,6 +948,67 @@ def test_functions_for_target_skips_references_without_functions():
             return [bn.ReferenceSource(None, None, 0x10)]
 
     assert adapter.functions_for_target(View(), Target.for_type("t")) == []
+
+
+def _counting_references(bv, queries, consumed):
+    original = bv.get_code_refs_for_type
+
+    def counting(name, max_items=None):
+        queries.append(str(name))
+        for reference in original(name, max_items=max_items):
+            consumed[0] += 1
+            yield reference
+
+    bv.get_code_refs_for_type = counting
+
+
+def test_functions_for_target_stops_at_the_limit():
+    bv, _, _ = socket_view()
+    functions = [bv.add_function(0x410000 + 0x100 * index, f"f{index}") for index in range(10)]
+    bv.type_refs["t"] = [functions[index % 10] for index in range(100)]
+    queries, consumed = [], [0]
+    _counting_references(bv, queries, consumed)
+    assert adapter.functions_for_target(bv, Target.for_type("t"), limit=4) == functions[:4]
+    assert consumed[0] == 4  # reading stopped at the fourth distinct function
+    assert adapter.functions_for_target(bv, Target.for_type("t"), limit=0) == []
+    for limit in (1, 3, 10, 50, adapter.MAX_REFRESH):
+        found = adapter.functions_for_target(bv, Target.for_type("t"), limit=limit)
+        assert len(found) == min(limit, 10) and len({function.start for function in found}) == len(found)
+    duplicates = bv.add_function(0x420000, "dup")
+    bv.type_refs["d"] = [duplicates] * 50
+    assert adapter.functions_for_target(bv, Target.for_field("d", "x")) == [duplicates]
+
+
+def test_functions_for_targets_dedupes_and_caps_the_queries():
+    bv, func, _ = socket_view()
+    other = bv.add_function(0x403000, "other")
+    for index in range(10):
+        bv.type_refs[f"t{index}"] = [other]
+    queries, consumed = [], [0]
+    _counting_references(bv, queries, consumed)
+    targets = ([Target.for_type(f"t{index}") for index in range(10)]
+               + [Target.for_field("t0", "x"), Target.for_field("*", "port"),
+                  Target.for_constant(0x401010, 1, 2), Target.for_constant(0x401010, 2, 2)])
+    assert adapter.functions_for_targets(bv, targets, [func, None, func], max_queries=3) == [func, other]
+    assert queries == ["t0", "t1", "t2"]
+    queries.clear()
+    assert adapter.functions_for_targets(bv, targets, [func]) == [func, other]
+    assert queries == [f"t{index}" for index in range(10)]  # "t0.x" reuses the "t0" query; "*" is never queried
+    queries.clear()
+    assert adapter.functions_for_targets(bv, targets, [func], limit=1) == [func]
+    assert queries == []  # the limit was reached before any query
+    assert adapter.functions_for_targets(bv, [Target.for_constant(0x401010, 1, 2)]) == [func]
+
+
+def test_type_exists():
+    bv, _, _ = socket_view()
+    assert adapter.type_exists(bv, "in_port_t") and not adapter.type_exists(bv, "missing_t")
+
+    def fail(name):
+        raise RuntimeError("no types")
+
+    bv.get_type_by_name = fail
+    assert adapter.type_exists(bv, "in_port_t") is False
 
 
 def test_refresh_functions():

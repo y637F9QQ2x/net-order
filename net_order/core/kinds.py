@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import enum
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from types import MappingProxyType
+from typing import List, Mapping, NamedTuple, Optional, Tuple
 
 from .errors import ParseError
 
-__all__ = ["KIND_ORDER", "Kind", "kind_choices", "kind_from_choice", "parse_kind"]
+__all__ = ("KIND_ORDER", "Kind", "kind_choices", "kind_from_choice", "parse_kind")
 
 
 class _Info(NamedTuple):
@@ -75,7 +76,7 @@ class Kind(str, enum.Enum):
         return _INFO[self].summary
 
 
-_INFO: Dict[Kind, _Info] = {
+_INFO: Mapping[Kind, _Info] = MappingProxyType({
     Kind.PORT: _Info(2, True, True, "Port, network order: htons(443)", "`htons(N)`, N in decimal"),
     Kind.IPV4: _Info(
         4, True, True, 'IPv4 address, network order: inet_addr("10.0.0.5")', '`inet_addr("a.b.c.d")`'
@@ -103,7 +104,7 @@ _INFO: Dict[Kind, _Info] = {
         "`__builtin_bswap32(0xN)` on big-endian targets, unchanged on little-endian ones",
     ),
     Kind.HOST: _Info(0, None, False, "Host order: never render (overrides built-in rules)", "never rendered"),
-}
+})
 
 #: Kinds in the order the user interface lists them.
 KIND_ORDER: Tuple[Kind, ...] = (

@@ -21,7 +21,7 @@ from .rules import (
     resolve_kind,
 )
 
-__all__ = ["decide", "member_slots"]
+__all__ = ("decide", "member_slots")
 
 
 def member_slots(span: StoreSpan, marks: MarkSet, *, builtin_rules: bool = True) -> List[MemberSlot]:

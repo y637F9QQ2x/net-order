@@ -9,7 +9,7 @@ from .checks import is_int
 from .errors import ParseError
 from .kinds import Kind, parse_kind
 
-__all__ = ["Plausibility", "parse_plausibility", "passes"]
+__all__ = ("Plausibility", "parse_plausibility", "passes")
 
 
 class Plausibility(str, enum.Enum):

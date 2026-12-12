@@ -17,7 +17,7 @@ from .checks import os_name_or_none
 from .errors import ParseError
 from .formatting import AF_INET, AF_INET6_BY_OS
 
-__all__ = [
+__all__ = (
     "LAYOUT_BSD",
     "LAYOUT_SA_FAMILY",
     "MAX_DECODE_BYTES",
@@ -26,7 +26,7 @@ __all__ = [
     "decode_sockaddr",
     "describe_bytes",
     "os_from_platform",
-]
+)
 
 LAYOUT_SA_FAMILY = "16-bit family"
 LAYOUT_BSD = "BSD sin_len + 8-bit family"

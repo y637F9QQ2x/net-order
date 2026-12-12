@@ -24,7 +24,7 @@ from binaryninja import (
 )
 
 from . import bn_adapter as adapter
-from .core.config import SETTINGS, SETTINGS_GROUP, SETTINGS_TITLE
+from .core.config import LEGACY_SETTINGS_GROUP, SETTINGS, SETTINGS_GROUP, SETTINGS_TITLE
 from .core.errors import ParseError
 from .core.kinds import KIND_ORDER, Kind, kind_choices, kind_from_choice
 from .core.marks import MarkSet, Target, parse_name_target
@@ -122,12 +122,14 @@ def _valid_address(bv: Any, address: Any) -> bool:
 
 def _apply(bv: Any, change: Callable[[MarkSet], MarkSet], targets: Sequence[Target],
            extra_functions: Sequence[Any] = ()) -> int:
-    """Store a mark change and re-analyze the functions it affects; returns how many."""
+    """Store a mark change and re-analyze the functions it affects; returns how many.
+
+    The functions are collected with bounded, deduplicated reference queries
+    (see :func:`bn_adapter.functions_for_targets`), so even clearing thousands
+    of marks does little work on the user interface thread.
+    """
     adapter.update_marks(bv, change)
-    functions: List[Any] = list(extra_functions)
-    for target in targets:
-        functions.extend(adapter.functions_for_target(bv, target))
-    return adapter.refresh_functions(functions)
+    return adapter.refresh_functions(adapter.functions_for_targets(bv, targets, extra_functions))
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +197,7 @@ def cmd_mark_by_name(bv: Any) -> Optional[Tuple[Target, Kind]]:
     if not binaryninja.get_form_input([name_field, kind_field], "Network Order: mark by name"):
         return None
     try:
-        target = parse_name_target(name_field.result or "")
+        target = parse_name_target(name_field.result or "", is_type_name=lambda name: adapter.type_exists(bv, name))
         kind = kind_from_choice(kind_field.result)
     except ParseError as exc:
         _error(f"Cannot mark: {exc}")
@@ -238,12 +240,38 @@ def cmd_show_rules(bv: Any) -> str:
     return report
 
 
-def cmd_clear_marks(bv: Any) -> int:
-    """Remove every mark from this binary (asks first in the user interface)."""
-    marks = adapter.marks_for(bv)
-    if not marks:
+def _discard_unreadable_marks(bv: Any) -> int:
+    """Offer to discard stored marks that cannot be parsed (a copy is kept); always returns 0."""
+    reason = adapter.stored_marks_unreadable(bv)
+    if reason is None:
         _message("This binary has no marks.")
         return 0
+    if _ui():
+        answer = binaryninja.show_message_box(
+            TITLE, f"The stored marks cannot be read ({reason}). Discard them? A copy is kept under "
+                   f"{adapter.MARKS_BACKUP_KEY}.",
+            MessageBoxButtonSet.YesNoButtonSet, MessageBoxIcon.QuestionIcon,
+        )
+        if answer != MessageBoxButtonResult.YesButton:
+            return 0
+    if adapter.discard_unreadable_marks(bv):
+        adapter.log("info", f"discarded the unreadable stored marks ({reason}); a copy is kept under "
+                            f"{adapter.MARKS_BACKUP_KEY}")
+    else:
+        adapter.log("info", "the stored marks changed meanwhile; nothing was discarded")
+    return 0
+
+
+def cmd_clear_marks(bv: Any) -> int:
+    """Remove every mark from this binary (asks first in the user interface).
+
+    When the binary has no readable marks but stores marks that cannot be
+    parsed (corrupt, or written by a newer version), it offers to discard
+    them, keeping a copy under :data:`bn_adapter.MARKS_BACKUP_KEY`.
+    """
+    marks = adapter.marks_for(bv)
+    if not marks:
+        return _discard_unreadable_marks(bv)
     if _ui():
         answer = binaryninja.show_message_box(
             TITLE, f"Remove all {len(marks)} marks from this binary?",
@@ -296,8 +324,13 @@ def _register_settings() -> None:
     settings = Settings()
     settings.register_group(SETTINGS_GROUP, SETTINGS_TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # Binary Ninja returns False for a key that is already registered (a second copy of the
+        # plugin, or a reload); only a key that is still missing afterwards is a real failure.
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.log("warn", f"could not register setting {key}")
+    migrated = adapter.migrate_settings()  # values stored under the first release's keys (netOrder.*)
+    if migrated:
+        adapter.log("info", f"settings carried over from {LEGACY_SETTINGS_GROUP}.*: {', '.join(migrated)}")
 
 
 def _register_commands() -> None:

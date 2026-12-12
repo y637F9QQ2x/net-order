@@ -88,6 +88,10 @@ SIGNATURES = [
     ("settings.py", "Settings", "contains", ["key"]),
     ("settings.py", "Settings", "get_bool", ["key", "resource"]),
     ("settings.py", "Settings", "get_string", ["key", "resource"]),
+    ("settings.py", "Settings", "get_bool_with_scope", ["key", "resource", "scope"]),
+    ("settings.py", "Settings", "get_string_with_scope", ["key", "resource", "scope"]),
+    ("settings.py", "Settings", "set_bool", ["key", "value", "resource", "scope"]),
+    ("settings.py", "Settings", "set_string", ["key", "value", "resource", "scope"]),
     ("constantrenderer.py", "ConstantRenderer", "register", []),
     ("constantrenderer.py", "ConstantRenderer", "renderer_name", None),
     ("constantrenderer.py", "ConstantRenderer", "is_valid_for_type", ["func", "type"]),
@@ -136,6 +140,7 @@ SIGNATURES = [
     ("types.py", "NamedTypeReferenceType", "named_type_class", []),
     ("types.py", "StructureType", "members", []),
     ("types.py", "StructureType", "member_at_offset", ["offset"]),
+    ("types.py", "StructureType", "type", []),
     ("types.py", "StructureMember", "type", None),
     ("types.py", "StructureMember", "name", None),
     ("types.py", "StructureMember", "offset", None),
@@ -226,7 +231,7 @@ def _enum_values(module, class_name):
     "name",
     ["InstructionTextTokenType", "HighLevelILOperation", "Endianness", "OperatorPrecedence",
      "NamedTypeReferenceClass", "TypeClass", "FunctionUpdateType", "MessageBoxButtonSet", "MessageBoxIcon",
-     "MessageBoxButtonResult", "SettingsScope"],
+     "MessageBoxButtonResult", "SettingsScope", "StructureVariant"],
 )
 def test_fake_enum_values_match(name):
     real = _enum_values("enums.py", name)
@@ -298,3 +303,38 @@ def test_settings_properties_follow_the_core_schema():
     }
     for key, properties in SETTINGS:
         assert set(properties) <= allowed, key
+
+
+# --------------------------------------------------------------------------- provenance
+
+#: Shortest text (with at least one space) counted as copied when it appears verbatim in the real API.
+MIN_COPIED_TEXT = 24
+
+
+def _texts(path):
+    """The string constants (and the literal parts of f-strings) of a Python file, whitespace-normalized."""
+    with open(path, encoding="utf-8") as handle:
+        module_tree = ast.parse(handle.read())
+    texts = []
+    for node in ast.walk(module_tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = " ".join(node.value.split())
+            if len(text) >= MIN_COPIED_TEXT and " " in text:
+                texts.append(text)
+    return texts
+
+
+def test_no_text_is_copied_from_the_real_api():
+    """The plugin and the stand-in share names and signatures with the real API, never its messages or docs."""
+    corpus = []
+    for folder, _, names in os.walk(API):
+        for name in sorted(names):
+            if name.endswith(".py"):
+                with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
+                    corpus.append(" ".join(handle.read().split()))
+    real = "\n".join(corpus)
+    ours = [os.path.join(ROOT, "tests", "fake_binaryninja", "binaryninja", "__init__.py")]
+    for folder, _, names in os.walk(os.path.join(ROOT, "net_order")):
+        ours.extend(os.path.join(folder, name) for name in sorted(names) if name.endswith(".py"))
+    copied = [(os.path.relpath(path, ROOT), text) for path in ours for text in _texts(path) if text in real]
+    assert not copied, f"text found verbatim in the Binary Ninja API sources: {copied}"

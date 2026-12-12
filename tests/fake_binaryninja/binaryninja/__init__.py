@@ -151,6 +151,12 @@ class TypeClass(enum.IntEnum):
     FragmentTypeClass = 13
 
 
+class StructureVariant(enum.IntEnum):
+    ClassStructureType = 0
+    StructStructureType = 1
+    UnionStructureType = 2
+
+
 class FunctionUpdateType(enum.IntEnum):
     UserFunctionUpdate = 0
     FullAutoFunctionUpdate = 1
@@ -231,13 +237,24 @@ _SCOPES = {"SettingsDefaultScope", "SettingsUserScope", "SettingsProjectScope", 
 
 
 class Settings:
-    """Dictionary-backed settings that validate registrations like the core schema."""
+    """Dictionary-backed settings that validate registrations like the core schema.
+
+    :attr:`values` is the user scope; like a settings file it may also hold
+    values of keys nobody has registered.  A key without a value there has its
+    schema default (the default scope).  Like the core, registering a setting
+    whose schema lists ``"aliases"`` (deprecated keys) carries a user value
+    stored under an alias over to the new key, and afterwards an alias key
+    names the new setting (Binary Ninja 6.0's ``contains`` answers True for
+    it), unless :attr:`honor_aliases` is False (to test the plugin's own
+    fallback).
+    """
 
     groups: Dict[str, str] = {}
     schema: Dict[str, Dict[str, Any]] = {}
     values: Dict[str, Any] = {}
     rejected: List[Tuple[str, str]] = []
     fail_reads = False
+    honor_aliases = True
 
     def __init__(self, instance_id: Optional[str] = None, handle: Any = None) -> None:
         self._instance_id = instance_id or "default"
@@ -247,6 +264,8 @@ class Settings:
         return True
 
     def register_setting(self, key: str, properties: str) -> bool:
+        if key in Settings.schema:
+            return False  # like the real core: a key that is already registered is not registered again
         try:
             props = json.loads(properties)
         except ValueError:
@@ -257,6 +276,11 @@ class Settings:
             Settings.rejected.append((key, problem))
             return False
         Settings.schema[key] = props
+        if Settings.honor_aliases and key not in Settings.values:
+            for alias in props.get("aliases", []):
+                if alias in Settings.values:
+                    Settings.values[key] = Settings.values[alias]
+                    break
         return True
 
     @staticmethod
@@ -293,19 +317,37 @@ class Settings:
         for scope in props.get("ignore", []):
             if scope not in _SCOPES:
                 return f"bad ignore scope {scope}"
+        aliases = props.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) and "." in alias for alias in aliases):
+            return "aliases must be a list of setting keys"
         return None
 
+    @staticmethod
+    def _resolve(key: str) -> str:
+        """The registered key that ``key`` names: itself, or the setting that lists it as an alias."""
+        if key in Settings.schema or not Settings.honor_aliases:
+            return key
+        for registered, props in Settings.schema.items():
+            if key in props.get("aliases", []):
+                return registered
+        return key
+
     def contains(self, key: str) -> bool:
-        return key in Settings.schema
+        return self._resolve(key) in Settings.schema
 
     def _get(self, key: str) -> Any:
         if Settings.fail_reads:
             raise RuntimeError("settings backend failure")
+        key = self._resolve(key)
         if key in Settings.values:
             return Settings.values[key]
         if key in Settings.schema:
             return Settings.schema[key].get("default")
         return None
+
+    def _scope(self, key: str) -> SettingsScope:
+        key = self._resolve(key)
+        return SettingsScope.SettingsUserScope if key in Settings.values else SettingsScope.SettingsDefaultScope
 
     def get_bool(self, key: str, resource: Any = None) -> bool:
         return bool(self._get(key))
@@ -314,6 +356,31 @@ class Settings:
         value = self._get(key)
         return "" if value is None else str(value)
 
+    def get_bool_with_scope(self, key: str, resource: Any = None,
+                            scope: SettingsScope = SettingsScope.SettingsAutoScope) -> Tuple[bool, SettingsScope]:
+        return self.get_bool(key), self._scope(key)
+
+    def get_string_with_scope(self, key: str, resource: Any = None,
+                              scope: SettingsScope = SettingsScope.SettingsAutoScope) -> Tuple[str, SettingsScope]:
+        return self.get_string(key), self._scope(key)
+
+    def _set(self, key: str, value: Any, kind: str, scope: SettingsScope) -> bool:
+        key = self._resolve(key)
+        if key not in Settings.schema or Settings.schema[key]["type"] != kind:
+            return False
+        if scope not in (SettingsScope.SettingsAutoScope, SettingsScope.SettingsUserScope):
+            return False  # only the user scope is modelled
+        Settings.values[key] = value
+        return True
+
+    def set_bool(self, key: str, value: bool, resource: Any = None,
+                 scope: SettingsScope = SettingsScope.SettingsAutoScope) -> bool:
+        return isinstance(value, bool) and self._set(key, value, "boolean", scope)
+
+    def set_string(self, key: str, value: str, resource: Any = None,
+                   scope: SettingsScope = SettingsScope.SettingsAutoScope) -> bool:
+        return isinstance(value, str) and self._set(key, value, "string", scope)
+
     @classmethod
     def _reset(cls) -> None:
         cls.groups = {}
@@ -321,6 +388,7 @@ class Settings:
         cls.values = {}
         cls.rejected = []
         cls.fail_reads = False
+        cls.honor_aliases = True
 
 
 # ---------------------------------------------------------------------------
@@ -582,10 +650,17 @@ class StructureType(Type):
             width = max((member.offset + member.type.width for member in members), default=0)
         super().__init__(width, registered_name)
         self._members = list(members)
+        self.union = union
         self.fail_members = False
+        self.members_reads = 0  # the real property builds a Python object per member on every read
+
+    @property
+    def type(self) -> StructureVariant:
+        return StructureVariant.UnionStructureType if self.union else StructureVariant.StructStructureType
 
     @property
     def members(self) -> List[StructureMember]:
+        self.members_reads += 1
         if self.fail_members:
             raise RuntimeError("members unavailable")
         return list(self._members)
@@ -594,7 +669,7 @@ class StructureType(Type):
         for member in self._members:
             if member.offset <= offset < member.offset + member.type.width:
                 return member
-        raise ValueError(f"No member exists at offset {offset}")
+        raise ValueError(f"offset {offset} lies inside no member of this structure")
 
 
 class NamedTypeReferenceType(Type):
@@ -623,7 +698,7 @@ class NamedTypeReferenceType(Type):
         t: Any = bv.get_type_by_id(self.type_id)
         while isinstance(t, NamedTypeReferenceType):
             if t.type_id in seen:
-                raise TypeError("Can't get target for recursively defined type")
+                raise TypeError("this typedef chain loops back on itself")
             seen.add(t.type_id)
             t = bv.get_type_by_id(t.type_id)
         return t
@@ -1109,7 +1184,7 @@ class ConstantRenderer:
 
     def register(self) -> None:
         if self.__class__.renderer_name is None:
-            raise ValueError("Renderer name is missing")
+            raise ValueError("a constant renderer needs renderer_name set before it is registered")
         ConstantRenderer._registered_renderers.append(self)
 
     def is_valid_for_type(self, func: Any, type: Any) -> bool:  # noqa: A002 - real signature

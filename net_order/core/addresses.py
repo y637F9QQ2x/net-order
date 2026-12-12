@@ -7,13 +7,13 @@ from typing import List
 from .byteorder import to_unsigned
 from .errors import ParseError
 
-__all__ = [
+__all__ = (
     "format_ipv6",
     "int_to_ipv4",
     "ipv4_from_bytes",
     "is_plausible_ipv4",
     "is_plausible_port",
-]
+)
 
 
 def _as_bytes(data: object, length: int, what: str) -> bytes:

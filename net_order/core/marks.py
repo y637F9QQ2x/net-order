@@ -12,14 +12,14 @@ import json
 import threading
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Dict, Hashable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Hashable, Iterable, List, Optional, Tuple
 
 from .byteorder import to_unsigned
 from .checks import check_names, check_str, is_int
 from .errors import ParseError
 from .kinds import Kind, parse_kind
 
-__all__ = [
+__all__ = (
     "MAX_JSON_LENGTH",
     "MAX_MARKS",
     "MAX_NAME_LENGTH",
@@ -32,7 +32,7 @@ __all__ = [
     "WILDCARD",
     "clean_name",
     "parse_name_target",
-]
+)
 
 MAX_MARKS = 10_000
 MAX_NAME_LENGTH = 256
@@ -138,9 +138,11 @@ def _canonical_target(target: object) -> Target:
     """``target`` validated the way the ``Target.for_*`` constructors and :meth:`MarkSet.from_json` do.
 
     Every target that enters a :class:`MarkSet` passes through here, so a set
-    can always be serialized and read back: a hand-built ``Target`` with an
+    that serializes can always be read back: a hand-built ``Target`` with an
     empty or non-string name, or an out-of-range constant, raises
-    :class:`ParseError` instead of corrupting the stored marks.
+    :class:`ParseError` instead of corrupting the stored marks.  (A set whose
+    JSON would exceed :data:`MAX_JSON_LENGTH` does not serialize at all; see
+    :meth:`MarkSet.to_json`.)
     """
     target = _check_target(target)
     if target.scope == SCOPE_FIELD:
@@ -154,21 +156,42 @@ def _canonical_target(target: object) -> Target:
     raise ParseError(f"unknown mark scope {target.scope!r}")
 
 
-def parse_name_target(text: object) -> Target:
+def _is_type_name(is_type_name: Callable[[str], bool], name: str) -> bool:
+    try:
+        return bool(is_type_name(name))
+    except Exception as exc:
+        raise ParseError(f"could not look up the type {name[:80]!r}: {type(exc).__name__}") from None
+
+
+def parse_name_target(text: object, *, is_type_name: Optional[Callable[[str], bool]] = None) -> Target:
     """Parse what a user typed: ``in_port_t`` (a type) or ``sockaddr_in.sin_port`` (a field).
 
     A leading C keyword (``struct``, ``union``...) is ignored and ``*.port``
     marks the field ``port`` of every structure.  Only the structure that
     directly contains the field may be named, so ``a.b.c`` is rejected.
+
+    Type names may contain dots themselves (Go's ``main.Port``).  When
+    ``is_type_name`` tells which names are types, a dotted name that is a
+    type is marked as that type, and ``main.Config.c2_port`` is read as the
+    field ``c2_port`` of the type ``main.Config``; every other name is parsed
+    as above.  A failing ``is_type_name`` raises :class:`ParseError`.
     """
     if not isinstance(text, str):
         raise ParseError(f"expected text, got {type(text).__name__}")
+    if is_type_name is not None and not callable(is_type_name):
+        raise ParseError(f"is_type_name must be callable, got {type(is_type_name).__name__}")
     name = " ".join(text.split())
     first, _, rest = name.partition(" ")
     if first in _C_KEYWORDS:
         if not rest:
             raise ParseError(f"enter a name after {first!r}")
         name = rest
+    if is_type_name is not None and "." in name:
+        if _is_type_name(is_type_name, name):
+            return Target.for_type(name)
+        prefix, _, field_name = name.rpartition(".")
+        if name.count(".") > 1 and _is_type_name(is_type_name, prefix):
+            return Target.for_field(prefix, field_name)
     if "." not in name:
         return Target.for_type(name)
     if name.count(".") > 1:
@@ -326,7 +349,14 @@ class MarkSet:
     # -- persistence ----------------------------------------------------------
 
     def to_json(self) -> str:
-        """Stable JSON form for the binary view's metadata."""
+        """Stable JSON form for the binary view's metadata.
+
+        A set whose JSON would be longer than :data:`MAX_JSON_LENGTH` (which
+        :meth:`from_json` refuses) raises :class:`ParseError`, so every
+        document this returns can be read back.  The size is checked here
+        rather than in :meth:`with_mark`, where serializing on every call
+        would make building a large set quadratic.
+        """
         document = {
             "version": _FORMAT_VERSION,
             "fields": [
@@ -339,14 +369,21 @@ class MarkSet:
                 for (address, value), kind in sorted(self._addresses.items())
             ],
         }
-        return json.dumps(document, sort_keys=True, separators=(",", ":"))
+        text = json.dumps(document, sort_keys=True, separators=(",", ":"))
+        if len(text) > MAX_JSON_LENGTH:
+            raise ParseError(f"the marks would take more than {MAX_JSON_LENGTH} characters to store")
+        return text
 
     @classmethod
     def from_json(cls, raw: object) -> "MarkSet":
         """Parse :meth:`to_json` output; any malformed input raises :class:`ParseError`."""
         if isinstance(raw, (bytes, bytearray)):
+            # More than 4 bytes per allowed character is too long whatever the text: reject it
+            # before decoding (UTF-8 needs at most 4 bytes per character).
+            if len(raw) > 4 * MAX_JSON_LENGTH:
+                raise ParseError(f"marks exceed {MAX_JSON_LENGTH} characters")
             try:
-                raw = bytes(raw).decode("utf-8")
+                raw = raw.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise ParseError(f"marks are not valid UTF-8: {exc.reason}") from None
         if not isinstance(raw, str):

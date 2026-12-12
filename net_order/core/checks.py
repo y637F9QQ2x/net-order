@@ -7,7 +7,7 @@ from typing import Optional, Tuple
 
 from .errors import ParseError
 
-__all__ = ["check_int", "check_names", "check_optional_int", "check_str", "is_int", "os_name_or_none"]
+__all__ = ("check_int", "check_names", "check_optional_int", "check_str", "is_int", "os_name_or_none")
 
 
 def is_int(value: object) -> bool:

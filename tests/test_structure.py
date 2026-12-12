@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import io
 import os
+import re
 import sys
 import tokenize
 
@@ -20,7 +21,12 @@ FORBIDDEN_MODULES = {
     "requests", "ctypes", "pickle", "marshal", "shelve", "multiprocessing", "webbrowser", "asyncio",
 }
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
-FORBIDDEN_OS_CALLS = {"system", "popen", "execv", "execve", "execl", "spawnl", "spawnv", "startfile", "fork"}
+FORBIDDEN_OS_CALLS = {
+    "system", "popen", "execv", "execve", "execl", "spawnl", "spawnv", "startfile", "fork", "forkpty",
+    "remove", "unlink", "rmdir", "removedirs", "posix_spawn", "posix_spawnp",
+}
+#: Every ``os.exec*`` and ``os.spawn*`` variant (execvp, execlpe, spawnvpe...) is forbidden too.
+FORBIDDEN_OS_PREFIXES = ("exec", "spawn")
 SKIPPED_DIRECTORIES = {"__pycache__", ".pytest_cache", ".git", "htmlcov"}
 
 
@@ -60,6 +66,30 @@ def _read(name):
         return handle.read()
 
 
+def _is_forbidden_os_name(name):
+    return name in FORBIDDEN_OS_CALLS or name.startswith(FORBIDDEN_OS_PREFIXES)
+
+
+def _forbidden_os_uses(tree):
+    """``(line, what)`` for every forbidden ``os`` call: ``os.unlink(...)``, ``from os import system``,
+    ``import os as o`` (an alias would hide later calls from the attribute check)."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if (alias.name == "os" or alias.name.startswith("os.")) and alias.asname:
+                    found.append((node.lineno, f"import {alias.name} as {alias.asname}"))
+        elif isinstance(node, ast.ImportFrom) and node.module == "os" and not node.level:
+            for alias in node.names:
+                if alias.name == "*" or _is_forbidden_os_name(alias.name):
+                    found.append((node.lineno, f"from os import {alias.name}"))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and isinstance(node.func.value, ast.Name) and node.func.value.id == "os"
+              and _is_forbidden_os_name(node.func.attr)):
+            found.append((node.lineno, f"os.{node.func.attr}()"))
+    return found
+
+
 PACKAGE_FILES = list(_python_files(PACKAGE))
 CORE_FILES = list(_python_files(CORE))
 TEST_FILES = list(_python_files(os.path.join(ROOT, "tests")))
@@ -78,6 +108,10 @@ def test_layout():
     for module in ("addresses", "byteorder", "checks", "config", "engine", "errors", "formatting", "kinds", "marks",
                    "plausibility", "report", "rules", "sockaddr"):
         assert os.path.isfile(os.path.join(CORE, f"{module}.py")), module
+    for path in CORE_FILES:
+        module = os.path.splitext(os.path.basename(path))[0]
+        if module != "__init__":
+            assert os.path.isfile(os.path.join(ROOT, "tests", f"test_core_{module}.py")), module
 
 
 def test_entry_point_contract():
@@ -127,15 +161,63 @@ def test_no_dynamic_code_execution_network_or_processes(path):
     for _, module, level in _imports(tree):
         if not level:
             assert module.split(".")[0] not in FORBIDDEN_MODULES, (path, module)
+            assert module.split(".")[0] != "os", (path, "the plugin needs no os module")
+    assert _forbidden_os_uses(tree) == [], path
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 assert node.func.id not in FORBIDDEN_CALLS, (path, node.lineno)
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                if node.func.value.id == "os":
-                    assert node.func.attr not in FORBIDDEN_OS_CALLS, (path, node.lineno)
                 if node.func.value.id == "importlib":
                     assert node.func.attr != "import_module", (path, node.lineno)
+
+
+@pytest.mark.parametrize("snippet", [
+    "os.unlink(p)", "os.remove(p)", "os.execvp(a, b)", "os.spawnvpe(m, a, b, e)", "os.posix_spawn(a, b, c)",
+    "from os import system", "from os import *", "import os as o; o.execvp(a, b)",
+])
+def test_the_os_rule_catches_every_spelling(snippet):
+    assert _forbidden_os_uses(ast.parse(snippet))
+
+
+def test_the_os_rule_allows_harmless_uses():
+    assert _forbidden_os_uses(ast.parse("import os\nos.path.join(a, b)\nfrom os import path")) == []
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=os.path.basename)
+def test_core_has_no_module_level_mutable_state(path):
+    """Module-level names in the core are bound once to immutable values (or functions/classes)."""
+    tree = _parse(path)
+    for node in tree.body:
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        assert not isinstance(value, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)), (
+            f"{path}:{node.lineno} binds a mutable container at module level"
+        )
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            assert value.func.id not in {"list", "dict", "set", "bytearray", "defaultdict"}, (path, node.lineno)
+        for target in targets:
+            assert isinstance(target, ast.Name), (path, node.lineno)
+    for node in ast.walk(tree):
+        assert not isinstance(node, (ast.Global, ast.Nonlocal)), (path, node.lineno)
+
+
+def test_core_lookup_tables_are_read_only():
+    from net_order.core import formatting, kinds, rules
+    from net_order.core.kinds import Kind
+
+    for table in (rules.BUILTIN_TYPE_RULES, rules.BUILTIN_FIELD_RULES, rules.STRUCT_ALIASES,
+                  rules.ALIASES_BY_CANONICAL, formatting.AF_INET6_BY_OS, formatting._CALL_NAMES, kinds._INFO):
+        with pytest.raises(TypeError):
+            table["x"] = None
+    with pytest.raises(TypeError):
+        rules.BUILTIN_FIELD_RULES[("my_struct", "port")] = Kind.PORT
+    assert rules.builtin_field_kind(["my_struct"], "port") is None
 
 
 @pytest.mark.parametrize("path", [p for p in PACKAGE_FILES if not p.endswith("__init__.py")
@@ -194,6 +276,8 @@ def test_text_files_are_utf8_without_bom_or_carriage_returns():
         assert not raw.startswith(b"\xef\xbb\xbf"), path
         assert b"\r" not in raw, path
         raw.decode("utf-8")
+        if path.endswith(".py"):
+            assert not raw.endswith(b"\n\n"), f"{path} ends with a blank line"
 
 
 def test_no_ai_attribution_anywhere():
@@ -213,14 +297,23 @@ def test_readme_has_no_author_byline():
 def test_readme_documents_commands_settings_kinds_and_rules():
     from net_order import plugin
     from net_order.core.config import SETTINGS
+    from net_order.core.formatting import AF_INET6_BY_OS
     from net_order.core.kinds import Kind
     from net_order.core.rules import BUILTIN_FIELD_RULES, BUILTIN_TYPE_RULES
 
     readme = _read("README.md")
     for _, name, _, _, _ in plugin.COMMANDS:
         assert name.split("\\")[-1] in readme, name
-    for key, _ in SETTINGS:
+    assert "Plugins > Network Order > Decode network-order data at address" in readme
+    for key, properties in SETTINGS:
         assert f"`{key}`" in readme, key
+        assert f"| `{key}` | {properties['title']} |" in readme, key
+    merged = " ".join(readme.split("### Merged stores", 1)[1].split("\n## ", 1)[0].split())
+    shown = {"linux": "Linux", "windows": "Windows", "darwin": "macOS", "freebsd": "FreeBSD",
+             "dragonfly": "DragonFly", "openbsd": "OpenBSD", "netbsd": "NetBSD", "solaris": "Solaris"}
+    assert set(shown) == set(AF_INET6_BY_OS)
+    for os_name, value in AF_INET6_BY_OS.items():
+        assert f"{value} on " in merged and shown[os_name] in merged, os_name
     for kind in Kind:
         assert f"`{kind.value}`" in readme, kind
     for name in BUILTIN_TYPE_RULES:
@@ -229,3 +322,34 @@ def test_readme_documents_commands_settings_kinds_and_rules():
         assert struct in readme and field in readme, (struct, field)
     assert "6061" in readme and "6676" in readme
     assert readme.startswith("# Network Order Constants\n")
+
+
+def test_readme_credits_prior_art():
+    readme = _read("README.md")
+    assert "\n## Prior art\n" in readme
+    section = " ".join(readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0].split())
+    for needle in ("Ghidra", "National Security Agency", "Apache-2.0", "IDA", "Hex-Rays", "Binary Ninja",
+                   "Vector 35", "No code from these projects is used; this implementation follows the public",
+                   "not affiliated with or endorsed by"):
+        assert needle in section, needle
+    assert re.search(r"\b(the )?(first|only) (plugin|tool|extension)\b", readme, re.IGNORECASE) is None
+    # credit without comparison: the section claims nothing over the tools it names
+    assert re.search(r"\b(first|best|better|faster|superior|unlike)\b", section, re.IGNORECASE) is None
+
+
+def test_third_party_material_carries_its_notice():
+    readme = _read("README.md")
+    section = " ".join(readme.split("\n## License\n", 1)[1].split())
+    for needle in (".github/workflows/release.yml", "Vector35/sample_plugin", ".github/PROVENANCE.md",
+                   "tests/fake_binaryninja/", "Vector35/binaryninja-api", "tests/fake_binaryninja/PROVENANCE.md",
+                   "MIT License"):
+        assert needle in section, needle
+    assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+    workflow = " ".join(_read(".github/PROVENANCE.md").split())
+    assert "https://github.com/Vector35/sample_plugin" in workflow and "copied unmodified" in workflow
+    stand_in = " ".join(_read("tests/fake_binaryninja/PROVENANCE.md").split())
+    assert "https://github.com/Vector35/binaryninja-api" in stand_in
+    assert "Copyright (c) 2015-2026 Vector 35 Inc" in stand_in
+    for notice in (workflow, stand_in):
+        assert "Permission is hereby granted, free of charge" in notice
+        assert "not affiliated with or endorsed by Vector 35" in notice

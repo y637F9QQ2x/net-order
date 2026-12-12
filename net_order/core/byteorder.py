@@ -12,7 +12,7 @@ from typing import Optional
 
 from .errors import ParseError
 
-__all__ = [
+__all__ = (
     "SUPPORTED_WIDTHS",
     "bswap",
     "bswap16",
@@ -26,7 +26,7 @@ __all__ = [
     "stored_to_logical",
     "to_unsigned",
     "try_unsigned",
-]
+)
 
 #: Integer widths (in bytes) the helpers accept.
 SUPPORTED_WIDTHS = (2, 4, 8)

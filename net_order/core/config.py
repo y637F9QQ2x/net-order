@@ -1,4 +1,10 @@
-"""Settings schema, validated render options and a small time-based cache."""
+"""Settings schema, validated render options and a small time-based cache.
+
+Every key is ``net_order.<name>``.  The first release used the group
+:data:`LEGACY_SETTINGS_GROUP` (``netOrder``); each setting lists its old key
+under ``"aliases"``, Binary Ninja's way to rename a setting, so a value stored
+under the old key is carried over to the new one (see :data:`LEGACY_KEYS`).
+"""
 
 from __future__ import annotations
 
@@ -10,25 +16,35 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .errors import ParseError
 from .plausibility import Plausibility, parse_plausibility
 
-__all__ = [
+__all__ = (
     "CachedValue",
     "KEY_BUILTIN_RULES",
     "KEY_ENABLED",
     "KEY_PLAUSIBILITY",
+    "LEGACY_KEYS",
+    "LEGACY_SETTINGS_GROUP",
     "RenderOptions",
     "SETTINGS",
     "SETTINGS_GROUP",
     "SETTINGS_TITLE",
     "options_from_values",
-]
+)
 
-SETTINGS_GROUP = "netOrder"
+#: The settings group: the plugin's package name, so every key is ``net_order.<name>``.
+SETTINGS_GROUP = "net_order"
+#: The settings group of the first release; its keys are the aliases of the current ones.
+LEGACY_SETTINGS_GROUP = "netOrder"
 SETTINGS_TITLE = "Network Order Constants"
-KEY_ENABLED = "netOrder.enabled"
-KEY_BUILTIN_RULES = "netOrder.builtinRules"
-KEY_PLAUSIBILITY = "netOrder.plausibility"
+KEY_ENABLED = SETTINGS_GROUP + ".enabled"
+KEY_BUILTIN_RULES = SETTINGS_GROUP + ".builtinRules"
+KEY_PLAUSIBILITY = SETTINGS_GROUP + ".plausibility"
 
-_NOT_PER_PROJECT = ["SettingsProjectScope", "SettingsResourceScope"]
+#: ``(key, key in the first release)`` for every setting, in registration order.
+LEGACY_KEYS: Tuple[Tuple[str, str], ...] = (
+    (KEY_ENABLED, LEGACY_SETTINGS_GROUP + ".enabled"),
+    (KEY_BUILTIN_RULES, LEGACY_SETTINGS_GROUP + ".builtinRules"),
+    (KEY_PLAUSIBILITY, LEGACY_SETTINGS_GROUP + ".plausibility"),
+)
 
 #: ``(key, properties)`` for every setting, in registration order.
 SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
@@ -38,7 +54,8 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         "default": True,
         "description": "Show constants of network-order fields and types in High Level IL and its language "
                        "views as htons(N), htonl(N) or inet_addr(\"a.b.c.d\").",
-        "ignore": _NOT_PER_PROJECT,
+        "aliases": [LEGACY_SETTINGS_GROUP + ".enabled"],
+        "ignore": ["SettingsProjectScope", "SettingsResourceScope"],
     }),
     (KEY_BUILTIN_RULES, {
         "title": "Built-in rules",
@@ -46,7 +63,8 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         "default": True,
         "description": "Recognize the socket and packet-header structures (sockaddr_in, in_addr, tcphdr...) and "
                        "the network typedefs (in_port_t, in_addr_t, __be16...). Your own marks apply either way.",
-        "ignore": _NOT_PER_PROJECT,
+        "aliases": [LEGACY_SETTINGS_GROUP + ".builtinRules"],
+        "ignore": ["SettingsProjectScope", "SettingsResourceScope"],
     }),
     (KEY_PLAUSIBILITY, {
         "title": "Plausibility filter",
@@ -59,7 +77,8 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
             "Render every value a rule matches.",
         ],
         "description": "Render a converted value only when it looks like a sane port or address.",
-        "ignore": _NOT_PER_PROJECT,
+        "aliases": [LEGACY_SETTINGS_GROUP + ".plausibility"],
+        "ignore": ["SettingsProjectScope", "SettingsResourceScope"],
     }),
 )
 

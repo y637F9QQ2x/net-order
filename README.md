@@ -22,7 +22,9 @@ no telemetry.
 
 ## Background
 
-This plugin implements two open feature requests for Binary Ninja:
+This plugin is a small, partial response to two open feature requests for
+Binary Ninja. It covers only part of what they ask for and is no substitute
+for a built-in solution:
 
 - [#6061 Integer endianness as a type annotation](https://github.com/Vector35/binaryninja-api/issues/6061):
   mark a structure field (for example `struct sockaddr_in::sin_port`) as
@@ -32,13 +34,8 @@ This plugin implements two open feature requests for Binary Ninja:
   read IP addresses and ports stored in a `sockaddr_in`, for example a C2
   address that malware embeds in its data.
 
-Other tools have touched the same problem from the data side, and credit goes
-to them for the idea: Ghidra lets you switch a data item's byte order in its
-*Data > Settings* (`Endian`), and IDA can show data items through custom data
-formats registered from its SDK or IDAPython (`register_custom_data_format`),
-which people have used to display IP addresses and ports. This plugin applies
-the same idea to constants in decompiled code and drives it from types, so a
-single rule covers every use of a field.
+Other tools already handle the data side of this problem; see *Prior art*
+below.
 
 ## Usage
 
@@ -50,7 +47,7 @@ single rule covers every use of a field.
    (*Port*, *IPv4 address*, ...). The function is re-analyzed and shows
    `htons(4444)`.
 3. To unmask a `sockaddr_in` embedded in data, select its first byte and choose
-   *Network Order > Decode network-order data at address*.
+   *Plugins > Network Order > Decode network-order data at address*.
 
 ## Commands
 
@@ -63,7 +60,7 @@ All commands are under *Plugins > Network Order* and in the command palette.
 | `Mark type or field by name...` | view | Marks a typedef (`my_port_t`) or a structure field (`my_config.c2_port`, `struct my_config.c2_port`, or `*.c2_port` for every structure) without going to a use of it. |
 | `Unmark...` | view | Lists every mark of the binary and removes the one you pick. |
 | `Show rules and marks` | view | Report of your marks, the kinds and the built-in rules. |
-| `Clear all marks` | view | Removes every mark of the binary (asks first). |
+| `Clear all marks` | view | Removes every mark of the binary (asks first). When the stored marks cannot be read, offers to discard them and keeps a copy (see *Marks*). |
 | `Decode network-order data at address` | address | Reads 28 bytes and shows them as a `sockaddr_in` or `sockaddr_in6` when a family value starts there, and the first 2, 4 and 16 bytes as a network-order port, IPv4 address and IPv6 address. |
 
 After a mark changes, the function at the cursor and the functions that
@@ -182,7 +179,7 @@ The first match wins:
 5. a built-in typedef rule.
 
 A `host` mark therefore switches a built-in rule off, and built-in rules can be
-switched off altogether with the setting `netOrder.builtinRules`.
+switched off altogether with the setting `net_order.builtinRules`.
 
 ### Merged stores
 
@@ -197,7 +194,8 @@ var_28.__offset(0x0).d = AF_INET | htons(4444) << 16;
 ```
 
 `AF_INET6` is named according to the target's operating system (10 on Linux,
-23 on Windows, 30 on macOS and iOS, 28 on FreeBSD, 24 on OpenBSD and NetBSD).
+23 on Windows, 30 on macOS and iOS, 28 on FreeBSD and DragonFly, 24 on OpenBSD
+and NetBSD, 26 on Solaris).
 Members without a kind are shown as hex and left out when they are zero. In a
 context that binds tighter than `|`, the whole expression is put in
 parentheses.
@@ -214,24 +212,39 @@ parentheses.
 
 Under *Settings > Network Order Constants*:
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `netOrder.enabled` | `true` | Render network-order constants. |
-| `netOrder.builtinRules` | `true` | Use the built-in field and typedef rules. Your marks apply either way. |
-| `netOrder.plausibility` | `normal` | `normal`, `strict` or `off`, see above. |
+| Key | Title | Default | Meaning |
+| --- | --- | --- | --- |
+| `net_order.enabled` | Render network-order constants | `true` | Render network-order constants. |
+| `net_order.builtinRules` | Built-in rules | `true` | Use the built-in field and typedef rules. Your marks apply either way. |
+| `net_order.plausibility` | Plausibility filter | `normal` | `normal`, `strict` or `off`, see above. |
 
 Changes are read within a second and apply the next time Binary Ninja renders
 a function.
 
+The first release used the keys `netOrder.enabled`, `netOrder.builtinRules` and
+`netOrder.plausibility`. Each setting lists its old key as an alias, so a value
+set under an old key carries over to the new one.
+
 ## Marks
 
-Marks are stored in the binary view's metadata under the key `netOrder.marks`
-(a small JSON document), so they are saved in the `.bndb` and come back when
-the database is reopened. A binary holds at most 10,000 marks; names are limited
-to 256 characters. Stored marks that cannot be parsed are ignored with a warning
-in the log. When a command changes a mark it reads the stored marks again
+Marks are stored in the binary view's metadata under the key `net_order.state`
+(a small, versioned JSON document), so they are saved in the `.bndb` and come
+back when the database is reopened. A binary holds at most 10,000 marks; names
+are limited to 256 characters, and a change that would make the stored JSON
+longer than 4,194,304 characters is refused with an error, so every saved set
+can be read back. When a command changes a mark it reads the stored marks again
 first; if the database cannot be read at that moment, the command reports the
 error and changes nothing, so a failed read never overwrites your marks.
+
+Stored marks that cannot be parsed (a corrupt entry, or one written by a newer
+version of the plugin) are ignored by the renderer with a warning in the log.
+The mark commands refuse to overwrite them and report why. `Clear all marks`
+offers to discard them (it asks first) and keeps a copy of the entry under the
+metadata key `net_order.state.corrupt`.
+
+The first release stored the same document under `netOrder.marks`. Such marks
+are read as before; the next change of a mark moves them to `net_order.state`
+and removes the old entry. Opening a database does not change it.
 
 ## Decoding data
 
@@ -255,10 +268,10 @@ Read as network-order values:
 
 Binary Ninja calls a Python constant renderer for every constant it renders,
 holding the GIL. The renderer accepts only 2- and 4-byte integer types (and
-typedefs of that width) in its type check, skips 0, reads the settings at most
-once per second and stops before touching the binary view when no field,
-typedef or marked constant can match. Disable it with `netOrder.enabled` if a
-very large function renders slowly.
+typedefs of that width) in its type check, skips 0 (unless the plausibility
+filter is off), reads the settings at most once per second and stops before
+touching the binary view when no field, typedef or marked constant can match.
+Disable it with `net_order.enabled` if a very large function renders slowly.
 
 ## Limitations
 
@@ -274,8 +287,43 @@ very large function renders slowly.
 - A field is identified by the name of the structure that directly contains
   it, so a mark on `my_config.port` does not apply to `port` fields of other
   structures nested inside `my_config`.
+- `Mark type or field by name...` reads `a.b` as the field `b` of the
+  structure `a`. Type names that contain dots themselves (Go's `main.Port`)
+  are looked up in the binary first: a dotted name that is a type there is
+  marked as that type, and `main.Config.c2_port` is read as the field
+  `c2_port` of `main.Config` when `main.Config` is a type there. Any other
+  name with more than one dot is rejected.
 - Ports and addresses that are computed at run time, or loaded from data, are
   not constants and are not rendered.
+
+## Prior art
+
+Showing a value in the byte order it is stored in is an established idea, and
+this plugin owes it to the tools below. Sincere thanks to their authors and
+maintainers:
+
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra) (National
+  Security Agency, Apache-2.0) lets you choose the byte order of a data item
+  in its *Data > Settings* (`Endian`).
+- [IDA Pro](https://hex-rays.com/ida-pro) (Hex-Rays, commercial) can show
+  data items through custom data types and formats registered from its SDK or
+  IDAPython (`register_custom_data_format`), for example to display a value
+  in another form.
+- [Binary Ninja](https://binary.ninja/) (Vector 35, commercial) itself lets
+  you change how a constant is displayed (*Display As*) and provides the
+  public ConstantRenderer API that this plugin is built on.
+
+Next to these tools, Network Order Constants is a modest, partial helper: it
+applies their idea to 2- and 4-byte constants in High Level IL, ties it to
+types and to a fixed list of socket and packet-header structures, and does not
+cover the many data formats they support.
+
+No code from these projects is used; this implementation follows the public
+Binary Ninja API documentation (ConstantRenderer), the publicly documented
+socket and packet-header structures (POSIX `<netinet/in.h>`, the C library and
+Windows SDK documentation) and RFC 5952 for the text form of IPv6 addresses.
+This plugin is not affiliated with or endorsed by these projects, the National
+Security Agency, Hex-Rays or Vector 35.
 
 ## Python API
 
@@ -292,8 +340,8 @@ without any Binary Ninja dependency:
   `resolve_kind`.
 - `core.marks`: `MarkSet` (immutable, JSON round trip), `Target` and
   `parse_name_target`.
-- `core.formatting`: `render` and `render_composite`, which return a list of
-  typed text pieces.
+- `core.formatting`: `render` and `render_composite`, which return a
+  `Rendering` (typed text pieces) or None.
 - `core.engine.decide(value, width, context, marks, options)`: the whole
   decision for one constant.
 - `core.sockaddr`: `decode_sockaddr` and `describe_bytes`.
@@ -344,5 +392,19 @@ python -m coverage report
 The coverage report covers `net_order/core` and fails below 90%.
 
 ## License
+
+Two parts of this repository rely on material that Vector 35 publishes, with
+thanks; neither is part of the plugin itself:
+
+- `.github/workflows/release.yml` is the release workflow of
+  [Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT
+  License), copied unmodified as its header invites. Its notice is in
+  `.github/PROVENANCE.md`.
+- The stand-in in `tests/fake_binaryninja/` was written for these tests and
+  contains no code of Binary Ninja, but it repeats the names, signatures and
+  enumeration values of the Binary Ninja Python API
+  ([Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api), MIT
+  License, Copyright (c) 2015-2026 Vector 35 Inc) so that the tests can run
+  without Binary Ninja. Its notice is in `tests/fake_binaryninja/PROVENANCE.md`.
 
 MIT, see [LICENSE](LICENSE).
