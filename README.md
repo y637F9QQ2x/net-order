@@ -22,9 +22,8 @@ no telemetry.
 
 ## Background
 
-This plugin is a small, partial response to two open feature requests for
-Binary Ninja. It covers only part of what they ask for and is no substitute
-for a built-in solution:
+This plugin covers part of what two open feature requests for Binary Ninja
+ask for:
 
 - [#6061 Integer endianness as a type annotation](https://github.com/Vector35/binaryninja-api/issues/6061):
   mark a structure field (for example `struct sockaddr_in::sin_port`) as
@@ -34,8 +33,9 @@ for a built-in solution:
   read IP addresses and ports stored in a `sockaddr_in`, for example a C2
   address that malware embeds in its data.
 
-Other tools already handle the data side of this problem; see *Prior art*
-below.
+radare2, Rizin and Cutter can already show an instruction's immediate as a
+port or an IPv4 address, and Ghidra and IDA Pro offer related display options;
+see *Prior art* below.
 
 ## Usage
 
@@ -298,32 +298,60 @@ Disable it with `net_order.enabled` if a very large function renders slowly.
 
 ## Prior art
 
-Showing a value in the byte order it is stored in is an established idea, and
-this plugin owes it to the tools below. Sincere thanks to their authors and
-maintainers:
+Several reverse-engineering tools can show a value in another form, including
+another byte order, a port or a network address:
 
+- [radare2](https://github.com/radareorg/radare2) (radareorg, LGPL-3.0 for
+  most of its code) has immediate-base hints for instructions: `ahi p` shows
+  an immediate as `htons(port)` in the disassembly and `ahi i` shows it as an
+  IPv4 address.
+- [Rizin](https://github.com/rizinorg/rizin) (rizinorg, LGPL-3.0) has the
+  same `ahi p` and `ahi i` immediate-base hints.
+- [Cutter](https://github.com/rizinorg/cutter) (rizinorg, GPL-3.0), a
+  reverse-engineering platform powered by Rizin, offers *Network Port* and
+  *IP Address* under *Set base of immediate value to..* in the disassembly
+  context menu.
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) (National
-  Security Agency, Apache-2.0) lets you choose the byte order of a data item
-  in its *Data > Settings* (`Endian`).
+  Security Agency, Apache-2.0) lets you choose the byte order of an integer
+  data item with its `Endian` setting (*Data > Settings...*).
 - [IDA Pro](https://hex-rays.com/ida-pro) (Hex-Rays, commercial) can show
   data items through custom data types and formats registered from its SDK or
   IDAPython (`register_custom_data_format`), for example to display a value
-  in another form.
-- [Binary Ninja](https://binary.ninja/) (Vector 35, commercial) itself lets
-  you change how a constant is displayed (*Display As*) and provides the
-  public ConstantRenderer API that this plugin is built on.
+  in another form. A format attached to the standard data types can also be
+  applied to instruction operands.
+- [Binary Ninja](https://binary.ninja/) (Vector 35, commercial) lets you
+  change how a constant is displayed (*Display As*) and provides the public
+  ConstantRenderer API that this plugin is built on. Its API repository
+  ([Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api),
+  MIT License) includes an example renderer,
+  `python/examples/bid64_constant.py`, that selects constants by their typedef
+  name.
 
-Next to these tools, Network Order Constants is a modest, partial helper: it
-applies their idea to 2- and 4-byte constants in High Level IL, ties it to
-types and to a fixed list of socket and packet-header structures, and does not
-cover the many data formats they support.
+Network Order Constants applies this kind of display to 2- and 4-byte
+constants in Binary Ninja's High Level IL and its language views. It picks the
+form from the types involved (the built-in socket and packet-header
+structures, the network typedefs, and the fields, typedefs and constants you
+mark), follows the target's byte order, and shows a merged store member by
+member. Thanks to the authors and maintainers of the projects above.
 
 No code from these projects is used; this implementation follows the public
-Binary Ninja API documentation (ConstantRenderer), the publicly documented
+Binary Ninja API documentation (ConstantRenderer), the C sockets API (`htons`,
+`htonl` and `inet_addr` in POSIX `<arpa/inet.h>`), the publicly documented
 socket and packet-header structures (POSIX `<netinet/in.h>`, the C library and
 Windows SDK documentation) and RFC 5952 for the text form of IPv6 addresses.
-This plugin is not affiliated with or endorsed by these projects, the National
+This plugin is not affiliated with or endorsed by radare2, Rizin, Cutter,
+Ghidra, IDA Pro or Binary Ninja, nor by radareorg, rizinorg, the National
 Security Agency, Hex-Rays or Vector 35.
+
+[IOC Harvester](https://github.com/y637F9QQ2x/ioc-harvester) (MIT), another
+plugin published from the same GitHub account, has two related commands.
+`Decode IPv4 and port at address` shows the 4 bytes at an address as an IPv4
+address (in network byte order and byte-swapped) and the leading two bytes as
+a network-order port; `Decode integer as IPv4 and port...` shows an integer you
+enter as an IPv4 address in both byte orders and a 16-bit value as a port after
+`htons`. This plugin's `Decode network-order data at address` also reads IPv6
+addresses and `sockaddr_in` and `sockaddr_in6` structures, in both the 16-bit
+family layout and the BSD `sin_len` layout.
 
 ## Python API
 

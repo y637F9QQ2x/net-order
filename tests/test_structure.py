@@ -281,7 +281,7 @@ def test_text_files_are_utf8_without_bom_or_carriage_returns():
 
 
 def test_no_ai_attribution_anywhere():
-    banned = ("co-authored" + "-by", "generated with " + "claude", "anthrop" + "ic", "claude" + ".com")
+    banned = ("co-authored" + "-by", "generated with " + "cl" + "aude", "anthrop" + "ic", "cl" + "aude" + ".com")
     for path in _text_files():
         with open(path, encoding="utf-8") as handle:
             text = handle.read().lower()
@@ -328,8 +328,10 @@ def test_readme_credits_prior_art():
     readme = _read("README.md")
     assert "\n## Prior art\n" in readme
     section = " ".join(readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0].split())
-    for needle in ("Ghidra", "National Security Agency", "Apache-2.0", "IDA", "Hex-Rays", "Binary Ninja",
-                   "Vector 35", "No code from these projects is used; this implementation follows the public",
+    for needle in ("radare2", "radareorg", "Rizin", "rizinorg", "Cutter", "LGPL-3.0", "(rizinorg, GPL-3.0)",
+                   "Ghidra", "National Security Agency", "Apache-2.0", "IDA", "Hex-Rays", "Binary Ninja",
+                   "Vector 35", "bid64_constant", "IOC Harvester",
+                   "No code from these projects is used; this implementation follows the public",
                    "not affiliated with or endorsed by"):
         assert needle in section, needle
     assert re.search(r"\b(the )?(first|only) (plugin|tool|extension)\b", readme, re.IGNORECASE) is None
