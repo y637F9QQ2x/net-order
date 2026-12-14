@@ -402,8 +402,17 @@ def test_real_names_that_mention_anonymous_are_kept(name):
     assert adapter._named((name,)) == (name,)
 
 
+@pytest.mark.parametrize("name", ["AnonDB", "UnnamedFeed", "anon_cafe", "AnonymousBad", "anonymousAdded",
+                                  "AnonDB1", "anon_struct_face"])
+def test_real_names_spelled_with_hex_letters_are_kept(name):
+    assert adapter._named((name,)) == (name,)
+
+
 @pytest.mark.parametrize("name", ["", "$S1", "<anonymous>", "<unnamed-tag>", "__anonymous_struct_3",
-                                  "__anon_union_0x10", "__unnamed", "anonymous", "anonymous_struct_12"])
+                                  "__anon_union_0x10", "__unnamed", "anonymous", "anonymous_struct_12",
+                                  "anon1", "unnamed_0x1a", "anon_union_3f", "anonymous0x10",
+                                  "anon_union_0xc", "anon_union_0xff", "anon_struct_0xFFFF", "anon_0xabcd",
+                                  "anon-0xbeef", "anon0xff"])
 def test_generated_anonymous_names_are_dropped(name):
     assert adapter._named((name,)) == ()
 

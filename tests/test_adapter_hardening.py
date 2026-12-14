@@ -156,6 +156,47 @@ def test_unmark_at_cursor_finds_marks_under_other_spellings(monkeypatch, struct_
     assert render_text(statement.src) == "htons(443)"
 
 
+def _chained_port_types(bv):
+    port_t = bv.define_named_type("port_t", U16)
+    return port_t, bv.define_named_type("c2port_t", port_t)
+
+
+def test_unmark_at_cursor_finds_a_type_mark_deeper_in_the_typedef_chain(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin._register_settings()
+    bv, func, _ = socket_view()
+    h = func.hlil
+    _, c2port_t = _chained_port_types(bv)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("port_t"), Kind.PORT))
+    c = const(h, 0xBB01, 2)
+    init = bn.HighLevelILVarInit(h, bn.Variable("p", c2port_t), c)
+    assert render_text(c) == "htons(443)"  # the mark on port_t applies through c2port_t...
+    assert [target.label for target in adapter.targets_at(init)] == ["type c2port_t", "constant 0xbb01 at 0x401010"]
+    assert "type port_t" in [target.label for target in adapter.targets_at(init, all_spellings=True)]
+    removed = plugin.cmd_unmark_at_cursor(bv, init)  # ...so it can be removed here
+    assert (removed.scope, removed.name) == ("type", "port_t")
+    assert adapter.load_marks(bv) == MarkSet()
+    assert render_text(c) is None
+
+
+def test_unmark_at_cursor_finds_a_type_mark_on_a_call_parameter(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin._register_settings()
+    bv, func, _ = socket_view()
+    h = func.hlil
+    _, c2port_t = _chained_port_types(bv)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_type("port_t"), Kind.PORT))
+    callee = bn.FunctionType(U32, [bn.FunctionParameter(c2port_t, "port")])
+    port = const(h, 0xBB01, 2)
+    call = bn.HighLevelILCall(h, bn.HighLevelILConstPtr(h, 0x402000, 8, expr_type=bn.PointerType(callee)), [port])
+    assert render_text(port) == "htons(443)"
+    labels = [target.label for target in adapter.targets_at(call, all_spellings=True)]
+    assert labels.count("type port_t") == 1 and "type c2port_t" in labels
+    removed = plugin.cmd_unmark_at_cursor(bv, call)
+    assert (removed.scope, removed.name) == ("type", "port_t")
+    assert render_text(port) is None
+
+
 # --------------------------------------------------------------------------- marks: races and read failures
 
 
@@ -428,3 +469,227 @@ def test_render_constant_ignores_hostile_values(value):
     tokens = bn.HighLevelILTokenEmitter()
     assert adapter.render_constant(c, c.expr_type, value, tokens, 1) is False
     assert tokens.tokens == []
+
+
+# --------------------------------------------------------------------------- rebased views and namespaced types
+
+_REBASE_DELTA = 0x10000000
+
+
+def _plain_constant(h, address):
+    c = const(h, 0x0500000A, 4, address=address)
+    bn.HighLevelILAdd(h, var(h, "x", U32), c)
+    return c
+
+
+def test_constant_marks_follow_a_rebase_of_the_same_view():
+    bv, func, _ = socket_view(session_id=21)
+    h = func.hlil
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401200, 0x0500000A, 4), Kind.IPV4))
+    assert render_text(_plain_constant(h, 0x401200)) == 'inet_addr("10.0.0.5")'
+    stored = MarkSet.from_json(bv.metadata[adapter.MARKS_KEY])
+    assert stored.base == bv.start  # the image base is stored with the constant marks
+    bv._image_base = bv.start + _REBASE_DELTA  # rebased: same session, same view type
+    moved = _plain_constant(h, 0x401200 + _REBASE_DELTA)
+    assert render_text(moved) == 'inet_addr("10.0.0.5")'
+    assert render_text(_plain_constant(h, 0x401200)) is None
+    assert adapter.marks_for(bv).base == bv.start + _REBASE_DELTA
+    # A mark added after the rebase is stored at the new base next to the moved one.
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401300 + _REBASE_DELTA, 1, 4),
+                                                           Kind.NET32))
+    reread = MarkSet.from_json(bv.metadata[adapter.MARKS_KEY])
+    assert reread.base == bv.start + _REBASE_DELTA
+    assert reread.address_kind(0x401200 + _REBASE_DELTA, 0x0500000A) is Kind.IPV4
+
+
+_LEGACY_DOCUMENT = (  # written before the image base was stored: an IPv4 mark at 0x401200
+    '{"addresses":[{"address":4198912,"kind":"ipv4","value":83886090}],"fields":[],"types":[],"version":1}')
+
+
+def test_legacy_constant_marks_follow_a_rebase_of_the_same_view():
+    bv, func, _ = socket_view(session_id=26)
+    h = func.hlil
+    bv.metadata[adapter.MARKS_KEY] = _LEGACY_DOCUMENT
+    adapter.on_view_ready(bv)
+    assert adapter.marks_for(bv).base == bv.start
+    assert render_text(_plain_constant(h, 0x401200)) == 'inet_addr("10.0.0.5")'
+    bv._image_base = bv.start + _REBASE_DELTA
+    marks = adapter.marks_for(bv)
+    assert marks.base == bv.start + _REBASE_DELTA
+    assert marks.address_kind(0x401200 + _REBASE_DELTA, 0x0500000A) is Kind.IPV4
+    assert marks.address_kind(0x401200, 0x0500000A) is None
+    assert render_text(_plain_constant(h, 0x401200 + _REBASE_DELTA)) == 'inet_addr("10.0.0.5")'
+    assert render_text(_plain_constant(h, 0x401200)) is None
+    # An edit after the rebase stores the moved address with the new base...
+    adapter.update_marks(bv, lambda current: current.with_mark(Target.for_type("t"), Kind.PORT))
+    stored = MarkSet.from_json(bv.metadata[adapter.MARKS_KEY])
+    assert stored.base == bv.start + _REBASE_DELTA
+    assert stored.address_kind(0x401200 + _REBASE_DELTA, 0x0500000A) is Kind.IPV4
+    assert adapter.marks_for(bv).address_kind(0x401200 + _REBASE_DELTA, 0x0500000A) is Kind.IPV4
+    # ...so rebasing back, or reopening at the original base, finds the mark where it was.
+    bv._image_base = None
+    assert adapter.marks_for(bv).address_kind(0x401200, 0x0500000A) is Kind.IPV4
+    reopened, _, _ = socket_view(session_id=27)
+    reopened.metadata.update(bv.metadata)
+    assert adapter.load_marks(reopened).address_kind(0x401200, 0x0500000A) is Kind.IPV4
+
+
+def test_legacy_constant_marks_read_first_after_a_rebase_belong_to_the_first_base():
+    bv, _, _ = socket_view(session_id=28)
+    bv.metadata[adapter.MARKS_KEY] = _LEGACY_DOCUMENT
+    assert adapter.stored_marks_unreadable(bv) is None  # the first read remembers the base it was read at
+    bv._image_base = bv.start + _REBASE_DELTA
+    assert adapter.load_marks(bv).address_kind(0x401200 + _REBASE_DELTA, 0x0500000A) is Kind.IPV4
+
+
+def test_rebasing_cached_marks_does_not_read_the_metadata(monkeypatch):
+    bv, _, _ = socket_view(session_id=29)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401200, 0x0500000A, 4), Kind.IPV4))
+    monkeypatch.setattr(adapter, "_MARKS_LOCK", None)  # taking the lock here would fail
+    bv.metadata_error = RuntimeError("no metadata reads on the renderer's thread")
+    bv._image_base = bv.start + _REBASE_DELTA
+    assert adapter.marks_for(bv).address_kind(0x401200 + _REBASE_DELTA, 0x0500000A) is Kind.IPV4
+    assert adapter.REGISTRY.get(adapter.view_key(bv)).base == bv.start + _REBASE_DELTA
+
+
+def test_rebasing_cached_marks_never_replaces_marks_published_meanwhile(monkeypatch):
+    bv, _, _ = socket_view(session_id=30)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401200, 0x0500000A, 4), Kind.IPV4))
+    published = MarkSet().with_mark(Target.for_type("my_port_t"), Kind.PORT)
+    cached = adapter.REGISTRY.get(adapter.view_key(bv))
+    original = MarkSet.at_base
+
+    def at_base(self, base):
+        if self is cached:  # a command publishes while the renderer moves the cached set
+            adapter.REGISTRY.set(adapter.view_key(bv), published)
+        return original(self, base)
+
+    monkeypatch.setattr(MarkSet, "at_base", at_base)
+    bv._image_base = bv.start + _REBASE_DELTA
+    assert adapter.marks_for(bv) is published
+    assert adapter.REGISTRY.get(adapter.view_key(bv)) is published
+
+
+def test_constant_marks_that_cannot_follow_a_rebase_are_dropped_like_on_load():
+    bv, func, _ = socket_view(session_id=31)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401200, 0x0500000A, 4), Kind.IPV4)
+                         .with_mark(Target.for_type("my_port_t"), Kind.PORT))
+    bv._image_base = 0  # 0x401200 - 0x404000 is below zero
+    assert adapter.marks_for(bv) == MarkSet() == adapter.load_marks(bv)
+    assert adapter.marks_for(bv).base == 0
+    assert render_text(_plain_constant(func.hlil, 0x401200)) is None
+
+
+def test_remembered_bases_are_bounded_and_unhashable_keys_are_skipped(monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_UNRECORDED_BASES", 2)
+    for session in range(3):
+        view, _, _ = socket_view(session_id=100 + session)
+        assert adapter._unrecorded_base(view, 0x1000 + session) == 0x1000 + session
+    assert len(adapter._UNRECORDED_BASES) == 2
+    assert adapter._unrecorded_base(view, 0x9000) == 0x1002  # remembered
+    monkeypatch.setattr(adapter, "view_key", lambda bv: ("session", [], "ELF"))
+    assert adapter._unrecorded_base(view, 0x9000) == 0x9000
+    assert len(adapter._UNRECORDED_BASES) == 2
+
+
+def test_constant_marks_follow_a_database_reopened_at_another_base():
+    bv, _, _ = socket_view(session_id=22)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401200, 0x0500000A, 4), Kind.IPV4))
+    reopened, func, _ = socket_view(session_id=23)
+    reopened.metadata.update(bv.metadata)
+    reopened._image_base = reopened.start + _REBASE_DELTA
+    assert adapter.load_marks(reopened).address_kind(0x401200 + _REBASE_DELTA, 0x0500000A) is Kind.IPV4
+    assert render_text(_plain_constant(func.hlil, 0x401200 + _REBASE_DELTA)) == 'inet_addr("10.0.0.5")'
+
+
+def test_unknown_image_base_keeps_constant_marks_where_they_are():
+    bv, func, _ = socket_view(session_id=24)
+    bv._image_base = RuntimeError("no image base")
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401200, 0x0500000A, 4), Kind.IPV4))
+    assert "base" not in bv.metadata[adapter.MARKS_KEY]
+    assert render_text(_plain_constant(func.hlil, 0x401200)) == 'inet_addr("10.0.0.5")'
+    assert adapter._image_base(bv) is None
+    bv._image_base = True
+    assert adapter._image_base(bv) is None
+
+
+def test_a_stored_image_base_that_cannot_be_applied_makes_the_marks_unreadable():
+    bv, _, _ = socket_view(session_id=25)
+    bv.metadata[adapter.MARKS_KEY] = (
+        '{"addresses":[{"address":16,"kind":"port","value":1}],"base":4096,"fields":[],"types":[],"version":1}')
+    bv._image_base = 0
+    assert adapter.stored_marks_unreadable(bv)
+    assert adapter.load_marks(bv) == MarkSet()
+    assert adapter.discard_unreadable_marks(bv)
+
+
+def _namespaced_view(monkeypatch):
+    """A view whose type lookups compare QualifiedName components, as Binary Ninja's core does."""
+    bv, func, _ = socket_view()
+    stored = ["ns", "Config"]
+
+    def components(name):
+        return list(bn.QualifiedName(name).name)
+
+    def get_code_refs_for_type(name, max_items=None):
+        if components(name) == stored:
+            yield bn.ReferenceSource(func, bv.arch, func.start)
+
+    def get_type_by_name(name):
+        return U16 if components(name) == stored else None
+
+    monkeypatch.setattr(bv, "get_code_refs_for_type", get_code_refs_for_type)
+    monkeypatch.setattr(bv, "get_type_by_name", get_type_by_name)
+    return bv, func
+
+
+def test_functions_using_a_namespaced_type_are_found(monkeypatch):
+    bv, func = _namespaced_view(monkeypatch)
+    assert adapter.functions_for_target(bv, Target.for_field("ns::Config", "port")) == [func]
+    assert adapter.functions_for_target(bv, Target.for_type("ns::Config")) == [func]
+    assert adapter.type_exists(bv, "ns::Config")
+    assert not adapter.type_exists(bv, "ns::Other")
+    assert adapter.functions_for_target(bv, Target.for_type("ns::Other")) == []
+
+
+def test_plain_spelling_is_the_fallback_for_namespaced_names(monkeypatch):
+    bv, func, _ = socket_view()
+    queries = []
+
+    def get_code_refs_for_type(name, max_items=None):
+        queries.append(name)
+        if isinstance(name, str) and name == "ns::Config":  # only the flat text matches here
+            yield bn.ReferenceSource(func, bv.arch, func.start)
+
+    def get_type_by_name(name):
+        queries.append(name)
+        return U16 if isinstance(name, str) and name == "ns::Config" else None
+
+    monkeypatch.setattr(bv, "get_code_refs_for_type", get_code_refs_for_type)
+    monkeypatch.setattr(bv, "get_type_by_name", get_type_by_name)
+    assert adapter.functions_for_target(bv, Target.for_type("ns::Config")) == [func]
+    assert [type(query) for query in queries] == [bn.QualifiedName, str]  # the precise query came first
+    assert list(queries[0].name) == ["ns", "Config"]
+    queries.clear()
+    assert adapter.type_exists(bv, "ns::Config")
+    assert [type(query) for query in queries] == [bn.QualifiedName, str]
+    queries.clear()
+    assert not adapter.type_exists(bv, "ns::Other")
+    assert adapter.functions_for_target(bv, Target.for_type("ns::Other")) == []
+    assert [type(query) for query in queries] == [bn.QualifiedName, str] * 2
+
+
+@pytest.mark.parametrize("name, parts", [
+    ("ns::Config", ["ns", "Config"]),
+    ("a::b::c", ["a", "b", "c"]),
+    ("std::map<int, ns::X>", ["std", "map<int, ns::X>"]),
+    ("plain", ["plain"]),
+    ("odd>::x", ["odd>", "x"]),
+])
+def test_split_qualified(name, parts):
+    assert adapter._split_qualified(name) == parts
+
+
+def test_names_with_empty_components_are_asked_for_as_written():
+    assert adapter._type_queries("::Config") == ["::Config"]
+    assert adapter._type_queries("Config") == ["Config"]

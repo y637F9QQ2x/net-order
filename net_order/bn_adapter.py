@@ -118,8 +118,12 @@ _EnumerationType = binaryninja.EnumerationType
 _TYPEDEF = NamedTypeReferenceClass.TypedefNamedTypeClass
 _UNION = StructureVariant.UnionStructureType
 #: Names compilers and loaders give to anonymous aggregates (``anonymous_struct_12``, ``__anon_union_0x10``).
+#: A numeric suffix is ``0x`` hex, or else holds at least one digit (and starts with one when no
+#: separator precedes it), so real names spelled with hex letters (``AnonDB``, ``UnnamedFeed``,
+#: ``anon_cafe``) are not taken for it.
 _ANONYMOUS_NAME = re.compile(
-    r"(?:__)?(?:anonymous|unnamed|anon)(?:[_-](?:struct|union|class|enum|type|tag))?(?:[_-]?(?:0x)?[0-9a-f]+)?",
+    r"(?:__)?(?:anonymous|unnamed|anon)(?:[_-](?:struct|union|class|enum|type|tag))?"
+    r"(?:[_-]?0x[0-9a-f]+|[_-](?=[0-9a-f]*[0-9])[0-9a-f]+|[0-9][0-9a-f]*)?",
     re.IGNORECASE,
 )
 
@@ -256,6 +260,53 @@ def _remove_metadata(bv: Any, key: str) -> None:
         pass
 
 
+_MAX_IMAGE_BASE = (1 << 64) - 1
+
+
+def _image_base(bv: Any) -> Optional[int]:
+    """The image base of ``bv`` (it changes when the view is rebased), or None when unavailable."""
+    try:
+        base = bv.image_base
+    except Exception:
+        return None
+    if isinstance(base, bool) or not isinstance(base, int) or not 0 <= base <= _MAX_IMAGE_BASE:
+        return None
+    return base
+
+
+#: Per view (by :func:`view_key`): the image base the view had when this session first read a stored
+#: marks document that records none (one written before the base was stored).  Its constant marks
+#: belong to that base, so they still move when the view is rebased later in the session.
+_UNRECORDED_BASES: Dict[Hashable, int] = {}
+_UNRECORDED_BASES_LOCK = threading.Lock()
+_MAX_UNRECORDED_BASES = 256
+
+
+def _unrecorded_base(bv: Any, base: int) -> int:
+    """The image base of a stored document without one: ``base`` the first time, the remembered one after."""
+    key = view_key(bv)
+    try:
+        with _UNRECORDED_BASES_LOCK:
+            known = _UNRECORDED_BASES.get(key)
+            if known is not None:
+                return known
+            _UNRECORDED_BASES[key] = base
+            while len(_UNRECORDED_BASES) > _MAX_UNRECORDED_BASES:
+                _UNRECORDED_BASES.pop(next(iter(_UNRECORDED_BASES)))
+    except TypeError:  # an unhashable key is never remembered
+        pass
+    return base
+
+
+def _parse_marks(bv: Any, raw: Any) -> MarkSet:
+    """Parse a stored marks document and move its constant marks to the current image base of ``bv``."""
+    marks = MarkSet.from_json(raw)
+    base = _image_base(bv)
+    if base is not None and marks.base is None and marks.has_addresses:
+        marks = marks.at_base(_unrecorded_base(bv, base))
+    return marks.at_base(base)
+
+
 def _read_marks(bv: Any, strict: bool) -> MarkSet:
     try:
         stored = _stored_marks(bv)
@@ -265,9 +316,9 @@ def _read_marks(bv: Any, strict: bool) -> MarkSet:
         log("warn", f"could not read stored marks: {exc}")
         return MarkSet()
     if stored is None:
-        return MarkSet()
+        return MarkSet().at_base(_image_base(bv))
     try:
-        return MarkSet.from_json(stored[1])
+        return _parse_marks(bv, stored[1])
     except ParseError as exc:
         if strict:
             raise RuntimeError(
@@ -290,7 +341,7 @@ def stored_marks_unreadable(bv: Any) -> Optional[str]:
     if stored is None:
         return None
     try:
-        MarkSet.from_json(stored[1])
+        _parse_marks(bv, stored[1])
     except ParseError as exc:
         return str(exc)
     return None
@@ -310,7 +361,7 @@ def discard_unreadable_marks(bv: Any) -> bool:
             return False
         key, raw = stored
         try:
-            MarkSet.from_json(raw)
+            _parse_marks(bv, raw)
         except ParseError:
             pass
         else:
@@ -334,7 +385,8 @@ def save_marks(bv: Any, marks: MarkSet) -> None:
     marks that were cleared from coming back from the old entry.
     """
     if marks:
-        bv.store_metadata(MARKS_KEY, marks.to_json())
+        # Records the image base with the constant marks, so a rebased view can move them.
+        bv.store_metadata(MARKS_KEY, marks.at_base(_image_base(bv)).to_json())
     else:
         _remove_metadata(bv, MARKS_KEY)
     _remove_metadata(bv, LEGACY_MARKS_KEY)
@@ -351,6 +403,18 @@ def marks_for(bv: Any) -> MarkSet:
     marks = REGISTRY.get(key)
     if marks is None:
         marks = REGISTRY.setdefault(key, load_marks(bv))
+    elif marks.has_addresses and marks.base is not None:
+        base = _image_base(bv)
+        if base is not None and base != marks.base:
+            # A rebased view keeps its session and view type, so the cached constant marks still
+            # hold the old addresses: move them in memory (no lock, no metadata read on this thread)
+            # and publish the result only while the cached set is still the one published.
+            try:
+                rebased = marks.at_base(base)
+            except ParseError as exc:
+                log("warn", f"could not move the constant marks to image base {base:#x}: {exc}")
+                rebased = MarkSet().at_base(base)  # what loading them at this base gives
+            marks = REGISTRY.replace(key, marks, rebased)
     return marks
 
 
@@ -364,7 +428,8 @@ def update_marks(bv: Any, change: Callable[[MarkSet], MarkSet]) -> MarkSet:
     the user's marks.  :func:`discard_unreadable_marks` removes such marks.
     """
     with _MARKS_LOCK:
-        updated = change(_read_marks(bv, strict=True))
+        # The published set carries the image base, so the renderer can move it after a rebase.
+        updated = change(_read_marks(bv, strict=True)).at_base(_image_base(bv))
         save_marks(bv, updated)
         REGISTRY.set(view_key(bv), updated)
     return updated
@@ -896,6 +961,26 @@ def _typedef_target(t: Any) -> Optional[Target]:
         return None
 
 
+def _named_type_targets(names: Iterable[str], width: int) -> List[Target]:
+    targets = []
+    for name in names:
+        try:
+            targets.append(Target.for_type(name, width))
+        except ParseError:
+            continue
+    return targets
+
+
+def _type_targets(t: Any, view: Any, all_spellings: bool) -> List[Optional[Target]]:
+    # A new mark goes on the outermost typedef.  The renderer matches a type mark on any name
+    # along the typedef chain, so finding the marks that apply lists every name on it.
+    first = _typedef_target(t)
+    width = _width_of(t)
+    if not all_spellings or width not in (2, 4):  # only 2- and 4-byte values are ever rendered
+        return [first]
+    return [first, *_named_type_targets(type_names(t, view), width)]
+
+
 def _field_targets(field: FieldRef, all_spellings: bool) -> List[Target]:
     # The names run from the outermost typedef to the structure itself (``SOCKADDR_IN``,
     # ``sockaddr_in``).  Every access to the structure, whatever typedef it goes through,
@@ -921,7 +1006,7 @@ def _targets_of(node: Any, view: Any, all_spellings: bool = False) -> Optional[L
         field, _ = field_context(node, 0, view)
         if field is not None and field.struct_names:
             found.extend(_field_targets(field, all_spellings))
-        found.append(_typedef_target(node.expr_type))
+        found.extend(_type_targets(node.expr_type, view, all_spellings))
     elif operation == _OP.HLIL_CONST:
         size = node.size
         if size in (2, 4):
@@ -929,10 +1014,14 @@ def _targets_of(node: Any, view: Any, all_spellings: bool = False) -> Optional[L
                 found.append(Target.for_constant(node.address, node.constant, size))
             except ParseError:
                 pass
+            if all_spellings:
+                # The type names the renderer matches for this constant: its own type, the
+                # variable, field or comparison it meets, a call parameter or the return type.
+                found.extend(_named_type_targets(constant_context(node, node.expr_type, size).type_names, size))
     elif operation == _OP.HLIL_VAR:
-        found.append(_typedef_target(_variable_type(node.var)))
+        found.extend(_type_targets(_variable_type(node.var), view, all_spellings))
     elif operation == _OP.HLIL_VAR_INIT:
-        found.append(_typedef_target(_variable_type(node.dest)))
+        found.extend(_type_targets(_variable_type(node.dest), view, all_spellings))
     targets = [target for target in found if target is not None]
     return targets or None
 
@@ -946,11 +1035,15 @@ def targets_at(instr: Any, limit: int = MAX_TARGETS, all_spellings: bool = False
     """
     view = _view_of(instr)
     result: List[Target] = []
+    labels: Set[str] = set()
     try:
         for found in instr.traverse(_targets_of, view, all_spellings):
             for target in found:
-                if target not in result:
-                    result.append(target)
+                # A type name met through targets of different widths is one mark, listed once.
+                if target in result or (all_spellings and target.label in labels):
+                    continue
+                result.append(target)
+                labels.add(target.label)
             if len(result) >= limit:
                 break
     except Exception as exc:
@@ -966,12 +1059,55 @@ def current_function(instr: Any) -> Any:
         return None
 
 
+_BRACKETS = {"<": 1, "(": 1, "[": 1, ">": -1, ")": -1, "]": -1}
+
+
+def _split_qualified(name: str) -> List[str]:
+    """``ns::Config`` -> ``["ns", "Config"]``; a ``::`` inside template or other brackets does not split."""
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    index = 0
+    while index < len(name):
+        char = name[index]
+        if char in _BRACKETS:
+            depth = max(0, depth + _BRACKETS[char])
+        elif depth == 0 and name.startswith("::", index):
+            parts.append(name[start:index])
+            index += 2
+            start = index
+            continue
+        index += 1
+    parts.append(name[start:])
+    return parts
+
+
+def _type_queries(name: str) -> List[Any]:
+    """How to ask Binary Ninja for the type ``name``, most precise first.
+
+    Type names are kept as flat text (``str`` of a QualifiedName), but Binary
+    Ninja turns a plain string into a one-component QualifiedName, which does
+    not match a namespaced type stored as ``["ns", "Config"]``.  Such a name is
+    therefore asked for by its components first, then as the plain string.
+    """
+    parts = _split_qualified(name)
+    if len(parts) > 1 and all(parts):
+        try:
+            return [binaryninja.QualifiedName(parts), name]
+        except Exception:
+            pass
+    return [name]
+
+
 def type_exists(bv: Any, name: str) -> bool:
     """Whether ``bv`` defines a type called ``name`` (False when the lookup fails)."""
-    try:
-        return bv.get_type_by_name(name) is not None
-    except Exception:
-        return False
+    for query in _type_queries(name):
+        try:
+            if bv.get_type_by_name(query) is not None:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _type_query(target: Target) -> Optional[str]:
@@ -980,6 +1116,28 @@ def _type_query(target: Target) -> Optional[str]:
     if not name or name == WILDCARD:
         return None
     return name
+
+
+def _collect_referencing_functions(references: Any, functions: List[Any], seen: Set[Any], limit: int) -> None:
+    try:
+        for reference in references:
+            function = reference.function
+            if function is None:
+                continue
+            try:
+                start = function.start
+            except Exception:
+                continue
+            if start in seen:
+                continue
+            seen.add(start)
+            functions.append(function)
+            if len(functions) >= limit:
+                break
+    finally:
+        close = getattr(references, "close", None)
+        if callable(close):
+            close()  # frees the core's reference list now instead of at garbage collection
 
 
 def functions_for_target(bv: Any, target: Target, limit: int = MAX_REFRESH) -> List[Any]:
@@ -996,26 +1154,11 @@ def functions_for_target(bv: Any, target: Target, limit: int = MAX_REFRESH) -> L
             return []
         functions: List[Any] = []
         seen: Set[Any] = set()
-        references = bv.get_code_refs_for_type(name, max_items=limit * 8)
-        try:
-            for reference in references:
-                function = reference.function
-                if function is None:
-                    continue
-                try:
-                    start = function.start
-                except Exception:
-                    continue
-                if start in seen:
-                    continue
-                seen.add(start)
-                functions.append(function)
-                if len(functions) >= limit:
-                    break
-        finally:
-            close = getattr(references, "close", None)
-            if callable(close):
-                close()  # frees the core's reference list now instead of at garbage collection
+        for query in _type_queries(name):
+            _collect_referencing_functions(bv.get_code_refs_for_type(query, max_items=limit * 8), functions, seen,
+                                           limit)
+            if functions:
+                break  # the fallback spelling is only asked when the precise one found nothing
         return functions
     except Exception as exc:
         log("debug", f"could not list functions using {target.label}: {exc}")

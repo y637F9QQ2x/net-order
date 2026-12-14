@@ -1321,6 +1321,14 @@ class BinaryView:
         return self._start
 
     @property
+    def image_base(self) -> int:
+        """The view's start unless a test sets ``_image_base`` (an Exception is raised)."""
+        base = getattr(self, "_image_base", None)
+        if isinstance(base, Exception):
+            raise base
+        return self._start if base is None else base
+
+    @property
     def functions(self) -> List[Function]:
         return list(self._functions)
 

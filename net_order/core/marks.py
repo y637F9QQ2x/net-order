@@ -203,14 +203,20 @@ def parse_name_target(text: object, *, is_type_name: Optional[Callable[[str], bo
 
 
 class MarkSet:
-    """An immutable collection of user marks with O(1) lookups."""
+    """An immutable collection of user marks with O(1) lookups.
 
-    __slots__ = ("_fields", "_types", "_addresses")
+    :attr:`base` is the image base the constant marks' addresses belong to
+    (None when unknown).  It records where the addresses come from rather than
+    what is marked, so equality and hashing ignore it.
+    """
+
+    __slots__ = ("_fields", "_types", "_addresses", "_base")
 
     def __init__(self) -> None:
         self._fields: Dict[Tuple[str, str], Kind] = {}
         self._types: Dict[str, Kind] = {}
         self._addresses: Dict[Tuple[int, int], Kind] = {}
+        self._base: Optional[int] = None
 
     # -- construction -----------------------------------------------------
 
@@ -219,6 +225,37 @@ class MarkSet:
         clone._fields = dict(self._fields)
         clone._types = dict(self._types)
         clone._addresses = dict(self._addresses)
+        clone._base = self._base
+        return clone
+
+    @property
+    def base(self) -> Optional[int]:
+        """The image base the addresses of the constant marks belong to (None when unknown)."""
+        return self._base
+
+    def at_base(self, base: Optional[int]) -> "MarkSet":
+        """This set for a view whose image base is ``base`` (a rebased view, for example).
+
+        When both bases are known and differ, every constant mark moves by their
+        difference; an address that would leave the valid range raises
+        :class:`ParseError`.  An unknown :attr:`base` is taken to be ``base``
+        already, and an unknown ``base`` (None) returns the set unchanged.
+        """
+        if base is None:
+            return self
+        if not is_int(base) or not 0 <= base <= _MAX_ADDRESS:
+            raise ParseError(f"invalid image base {base!r}")
+        clone = self._copy()
+        clone._base = base
+        if self._base is None or self._base == base:
+            return clone
+        delta = base - self._base
+        clone._addresses = {}
+        for (address, value), kind in self._addresses.items():
+            moved = address + delta
+            if not 0 <= moved <= _MAX_ADDRESS:
+                raise ParseError(f"constant mark at {_hex(address)} cannot move to image base {_hex(base)}")
+            clone._addresses[(moved, value)] = kind
         return clone
 
     def with_mark(self, target: Target, kind: Kind) -> "MarkSet":
@@ -369,6 +406,9 @@ class MarkSet:
                 for (address, value), kind in sorted(self._addresses.items())
             ],
         }
+        if self._addresses and self._base is not None:
+            # Optional: lets a rebased view move the constant marks (older readers ignore it).
+            document["base"] = self._base
         text = json.dumps(document, sort_keys=True, separators=(",", ":"))
         if len(text) > MAX_JSON_LENGTH:
             raise ParseError(f"the marks would take more than {MAX_JSON_LENGTH} characters to store")
@@ -402,7 +442,11 @@ class MarkSet:
         sections = {name: _section(document, name) for name in ("fields", "types", "addresses")}
         if sum(len(items) for items in sections.values()) > MAX_MARKS:
             raise ParseError(f"more than {MAX_MARKS} marks")
+        base = document.get("base")
+        if base is not None and (type(base) is not int or not 0 <= base <= _MAX_ADDRESS):
+            raise ParseError("invalid image base of the constant marks")
         marks = cls()
+        marks._base = base
         for item in sections["fields"]:
             marks._store(Target.for_field(_get(item, "struct", str), _get(item, "field", str)), _kind(item))
         for item in sections["types"]:
@@ -492,6 +536,20 @@ class MarkRegistry:
         with self._lock:
             current = self._views.get(key)
             if current is not None:
+                return current
+            self._insert(key, marks)
+            return marks
+
+    def replace(self, key: Hashable, expected: MarkSet, marks: MarkSet) -> MarkSet:
+        """Store ``marks`` for view ``key`` unless marks other than ``expected`` are stored; return the stored marks.
+
+        A reader that derived ``marks`` from ``expected`` uses this so that it
+        can never replace marks that a writer published after it read them.
+        """
+        self._check(key, marks)
+        with self._lock:
+            current = self._views.get(key)
+            if current is not None and current is not expected:
                 return current
             self._insert(key, marks)
             return marks

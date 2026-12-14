@@ -162,6 +162,8 @@ SIGNATURES = [
     ("binaryview.py", "BinaryView", "view_type", []),
     ("binaryview.py", "BinaryView", "endianness", []),
     ("binaryview.py", "BinaryView", "platform", []),
+    ("binaryview.py", "BinaryView", "image_base", []),
+    ("types.py", "QualifiedName", "__init__", ["name"]),
     ("binaryview.py", "BinaryViewType", "add_binaryview_finalized_event", ["callback"]),
     ("binaryview.py", "BinaryViewType", "add_binaryview_initial_analysis_completion_event", ["callback"]),
     ("binaryview.py", "ReferenceSource", "function", None),

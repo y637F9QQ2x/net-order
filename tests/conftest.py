@@ -38,6 +38,7 @@ def _fresh_state():
 
     binaryninja._reset()
     bn_adapter.REGISTRY.clear()
+    bn_adapter._UNRECORDED_BASES.clear()
     bn_adapter.OPTIONS.invalidate()
     bn_adapter._RENDERER.clear()
     bn_adapter._ERRORS["count"] = 0
@@ -45,6 +46,7 @@ def _fresh_state():
     yield
     binaryninja._reset()
     bn_adapter.REGISTRY.clear()
+    bn_adapter._UNRECORDED_BASES.clear()
     bn_adapter.OPTIONS.invalidate()
     bn_adapter._RENDERER.clear()
 

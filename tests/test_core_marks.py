@@ -345,3 +345,71 @@ def test_registry_is_safe_under_concurrent_updates():
     for thread in threads:
         thread.join()
     assert not errors and len(registry) <= 8
+
+
+# --------------------------------------------------------------------------- image base of constant marks
+
+
+def test_constant_marks_move_with_the_image_base():
+    marks = MarkSet().with_mark(Target.for_constant(0x140001234, 0x5C11, 2), Kind.PORT)
+    assert marks.base is None
+    at_old = marks.at_base(0x140000000)
+    assert at_old.base == 0x140000000 and at_old == marks  # an unknown base is taken as the given one
+    stored = json.loads(at_old.to_json())
+    assert stored["base"] == 0x140000000
+    loaded = MarkSet.from_json(at_old.to_json())
+    assert loaded.base == 0x140000000
+    rebased = loaded.at_base(0x180000000)
+    assert rebased.address_kind(0x180001234, 0x5C11) is Kind.PORT
+    assert rebased.address_kind(0x140001234, 0x5C11) is None
+    assert rebased.base == 0x180000000 and rebased.at_base(0x180000000) == rebased
+    assert rebased.with_mark(Target.for_type("t"), Kind.PORT).base == 0x180000000
+    assert loaded.at_base(None) is loaded
+
+
+def test_image_base_is_written_only_for_constant_marks():
+    types_only = MarkSet().with_mark(Target.for_type("t"), Kind.PORT).at_base(0x400000)
+    assert "base" not in json.loads(types_only.to_json())
+    assert MarkSet.from_json(types_only.to_json()).base is None
+
+
+def test_documents_without_an_image_base_load_unchanged():
+    raw = '{"addresses":[{"address":4198416,"kind":"port","value":47873}],"fields":[],"types":[],"version":1}'
+    marks = MarkSet.from_json(raw)
+    assert marks.base is None
+    assert marks.at_base(0x10000000).address_kind(0x401010, 0xBB01) is Kind.PORT
+
+
+@pytest.mark.parametrize("base", ["0x400000", -1, 1 << 64, True, 1.5])
+def test_invalid_stored_image_base_is_a_parse_error(base):
+    document = {"version": 1, "fields": [], "types": [], "addresses": [], "base": base}
+    with pytest.raises(ParseError):
+        MarkSet.from_json(json.dumps(document))
+
+
+@pytest.mark.parametrize("base", [-1, 1 << 64, True, "0"])
+def test_invalid_image_base_to_move_to_is_a_parse_error(base):
+    with pytest.raises(ParseError):
+        MarkSet().at_base(base)
+
+
+def test_moving_a_constant_mark_out_of_range_is_a_parse_error():
+    marks = MarkSet.from_json(
+        '{"addresses":[{"address":16,"kind":"port","value":1}],"base":4096,"fields":[],"types":[],"version":1}')
+    with pytest.raises(ParseError):
+        marks.at_base(0)
+
+
+def test_registry_replace_publishes_only_over_the_expected_marks():
+    registry = MarkRegistry()
+    first = MarkSet().with_mark(Target.for_constant(0x401000, 1, 4), Kind.PORT)
+    moved = first.at_base(0x400000)
+    assert registry.replace("v", first, moved) is moved  # nothing stored yet
+    assert registry.get("v") is moved and registry.any_addresses()
+    other = MarkSet().with_mark(Target.for_type("t"), Kind.PORT)
+    assert registry.replace("v", first, other) is moved  # a writer published meanwhile: kept
+    assert registry.get("v") is moved
+    assert registry.replace("v", moved, other) is other
+    assert registry.get("v") is other and not registry.any_addresses()
+    with pytest.raises(ParseError):
+        registry.replace("v", other, "not marks")
