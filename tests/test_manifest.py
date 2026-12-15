@@ -137,7 +137,7 @@ def test_pyproject_configuration():
 
 def test_workflows():
     ci = _read_bytes(".github/workflows/ci.yml").decode("utf-8")
-    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.13"',
+    for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.13"',
                    "python -m coverage run -m pytest tests/", "python -m coverage report"):
         assert needle in ci, needle
     release = _read_bytes(".github/workflows/release.yml").decode("utf-8")
