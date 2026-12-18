@@ -693,3 +693,47 @@ def test_split_qualified(name, parts):
 def test_names_with_empty_components_are_asked_for_as_written():
     assert adapter._type_queries("::Config") == ["::Config"]
     assert adapter._type_queries("Config") == ["Config"]
+
+
+# --------------------------------------------------------------------------- bounded messages from stored marks
+
+#: Stored marks whose version alone is megabytes long (a damaged or crafted database), under the size cap.
+_HUGE_VERSION_MARKS = [
+    '{"version": "' + "A" * 3_900_000 + '"}',
+    '{"version": [' + ",".join(["0"] * 1_300_000) + "]}",
+    '{"version": ' + "9" * 4000 + "}",
+]
+
+
+def _texts():
+    return [text for _, text, _ in bn.LOG] + [text for _, text, _, _ in bn.MESSAGES]
+
+
+@pytest.mark.parametrize("raw", _HUGE_VERSION_MARKS, ids=["long-string", "long-list", "long-int"])
+def test_unreadable_marks_with_a_huge_version_give_short_messages(monkeypatch, raw):
+    assert len(raw) <= core_marks.MAX_JSON_LENGTH
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin._register_settings()
+    bv, _, _ = socket_view()
+    bv.metadata[adapter.MARKS_KEY] = raw
+    bn.UI_ENABLED = True
+    assert len(adapter.stored_marks_unreadable(bv)) < 200
+    # A mark command refuses to overwrite them; _safe reports the error with its traceback.
+    bn.queue_response("form", ["my_port_t", 0])
+    assert plugin._safe(plugin.cmd_mark_by_name)(bv) is None
+    assert bv.metadata == {adapter.MARKS_KEY: raw}
+    _, reported, _, _ = bn.MESSAGES[-1]
+    assert "stored marks cannot be read" in reported and "nothing was changed" in reported
+    assert len(reported) < 20_000 and max(len(line) for line in reported.splitlines()) < 500
+    # Clear all marks asks before discarding them, quoting the reason.
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.YesButton)
+    assert plugin.cmd_clear_marks(bv) == 0
+    _, question, buttons, _ = bn.MESSAGES[-1]
+    assert buttons == bn.MessageBoxButtonSet.YesNoButtonSet
+    assert question.startswith("The stored marks cannot be read (") and len(question) < 400
+    assert bv.metadata == {adapter.MARKS_BACKUP_KEY: raw}
+    assert any("discarded the unreadable stored marks" in text for _, text, _ in bn.LOG)
+    for text in _texts():
+        assert "AAAA" not in text and "0,0,0" not in text and "9999" not in text
+        assert max(len(line) for line in text.splitlines()) < 500
+    assert all(len(text) < 400 for _, text, _ in bn.LOG if "Traceback" not in text)

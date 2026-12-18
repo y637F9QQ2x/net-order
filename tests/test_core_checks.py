@@ -21,3 +21,27 @@ def test_checks():
                  lambda: checks.check_names(["a", 1], "x")):
         with pytest.raises(ParseError):
             call()
+
+
+def test_describe_value_is_short_for_any_value():
+    from net_order.core import Kind
+
+    assert checks.describe_value(None) == "None" and checks.describe_value(True) == "True"
+    assert checks.describe_value(3) == "3" and checks.describe_value(-(1 << 63)) == repr(-(1 << 63))
+    assert checks.describe_value((1 << 64) - 1) == repr((1 << 64) - 1)
+    assert checks.describe_value(1 << 64) == "an int of 65 bits"
+    assert checks.describe_value(10**5000) == "an int of 16610 bits"
+    assert checks.describe_value(-(10**5000)) == "an int of 16610 bits"
+    assert checks.describe_value(1.5) == "1.5"
+    assert checks.describe_value("abc") == "'abc'" and checks.describe_value(b"ab") == "b'ab'"
+    assert checks.describe_value(Kind.PORT) == "'port'"  # a str enum is shown by its text
+    assert checks.describe_value([0] * 1_000_000) == "list" and checks.describe_value(object()) == "object"
+    for huge in ("x" * 1_000_000, b"y" * 1_000_000, bytearray(1_000_000), "\x00" * 100):
+        text = checks.describe_value(huge)
+        assert len(text) <= checks.MAX_DESCRIBED_LENGTH and text.endswith("...")
+
+    class Loud(int):
+        def __repr__(self):
+            raise AssertionError("never called")
+
+    assert checks.describe_value(Loud(7)) == "7"

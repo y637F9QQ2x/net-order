@@ -7,7 +7,54 @@ from typing import Optional, Tuple
 
 from .errors import ParseError
 
-__all__ = ("check_int", "check_names", "check_optional_int", "check_str", "is_int", "os_name_or_none")
+__all__ = (
+    "MAX_DESCRIBED_LENGTH",
+    "check_int",
+    "check_names",
+    "check_optional_int",
+    "check_str",
+    "describe_value",
+    "is_int",
+    "os_name_or_none",
+)
+
+#: The longest text :func:`describe_value` returns for a value shown by its repr.
+MAX_DESCRIBED_LENGTH = 40
+#: Ints wider than this are described by their size instead of their digits.
+_MAX_DESCRIBED_BITS = 64
+
+
+def describe_value(value: object) -> str:
+    """A short description of ``value`` for an error message, whatever its size.
+
+    Error messages built from caller or stored data must stay small, and
+    building them must not fail: ``repr`` of an int with more than 4300
+    decimal digits raises ``ValueError``, and the repr of a long string, a
+    huge container or an arbitrary object can be megabytes long.  An int
+    wider than 64 bits is described by its bit length, ``None``, bools,
+    ints and floats by their repr, strings and bytes by the repr of a short
+    prefix (at most :data:`MAX_DESCRIBED_LENGTH` characters in all), and
+    anything else by its type name.
+    """
+    if isinstance(value, bool) or value is None:
+        return repr(value)
+    if isinstance(value, int):
+        bits = value.bit_length()
+        if bits > _MAX_DESCRIBED_BITS:
+            return f"an int of {bits} bits"
+        text = int.__repr__(value)
+    elif isinstance(value, float):
+        text = float.__repr__(value)
+    elif isinstance(value, (str, bytes, bytearray)):
+        # Slice through the built-in type, so a subclass (a str enum, for example) cannot
+        # change what is copied, and only a short prefix is ever copied.
+        base = str if isinstance(value, str) else bytes if isinstance(value, bytes) else bytearray
+        text = repr(base.__getitem__(value, slice(0, MAX_DESCRIBED_LENGTH)))
+    else:
+        return type(value).__name__
+    if len(text) > MAX_DESCRIBED_LENGTH:
+        text = text[:MAX_DESCRIBED_LENGTH - 3] + "..."
+    return text
 
 
 def is_int(value: object) -> bool:

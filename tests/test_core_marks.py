@@ -413,3 +413,70 @@ def test_registry_replace_publishes_only_over_the_expected_marks():
     assert registry.get("v") is other and not registry.any_addresses()
     with pytest.raises(ParseError):
         registry.replace("v", other, "not marks")
+
+
+# --------------------------------------------------------------------------- bounded error messages
+
+
+@pytest.mark.parametrize("raw", [
+    '{"version": "' + "A" * 1_000_000 + '"}',
+    '{"version": [' + ",".join(["0"] * 200_000) + "]}",
+    '{"version": ' + "9" * 4000 + "}",
+    '{"version": -' + "9" * 4000 + "}",
+    '{"version": {"a": "' + "B" * 100_000 + '"}}',
+    '{"version": 1e308}',
+    '{"version": 1000000000}',
+])
+def test_a_huge_stored_version_gives_a_short_error(raw):
+    # The stored document is untrusted: the error text reaches message boxes and the log,
+    # so it is built from the version's type or a bounded number, never its full text.
+    assert len(raw) <= m.MAX_JSON_LENGTH
+    with pytest.raises(ParseError) as caught:
+        MarkSet.from_json(raw)
+    assert len(str(caught.value)) < 200
+    assert "AAAA" not in str(caught.value) and "9999" not in str(caught.value)
+
+
+@pytest.mark.parametrize("raw, message", [
+    ('{"version": 2}', "unsupported marks format version 2"),
+    ('{"version": -3}', "unsupported marks format version -3"),
+    ('{"version": 999999999}', "unsupported marks format version 999999999"),
+    ('{"version": 1000000000}', "unsupported marks format version (out of range)"),
+    ('{"version": "1"}', "marks format version must be an integer, got str"),
+    ('{"version": true}', "marks format version must be an integer, got bool"),
+    ('{"version": 1.0}', "marks format version must be an integer, got float"),
+    ('{"fields": []}', "marks have no format version"),
+    ('{"version": null}', "marks have no format version"),
+])
+def test_unsupported_versions_are_named_when_short(raw, message):
+    with pytest.raises(ParseError) as caught:
+        MarkSet.from_json(raw)
+    assert str(caught.value) == message
+
+
+@pytest.mark.parametrize("call", [
+    lambda: Target.for_constant(10**5000, 1, 2),
+    lambda: Target.for_constant(1, 1, 10**5000),
+    lambda: Target.for_constant(1, 10**5000, 2),
+    lambda: Target.for_constant("x" * 1_000_000, 1, 2),
+    lambda: Target.for_field("a", "b", -(10**5000)),
+    lambda: Target.for_field("a", "b", "w" * 1_000_000),
+    lambda: MarkSet().with_mark(Target(m.SCOPE_ADDRESS, address=1, value=10**5000), Kind.PORT),
+    lambda: MarkSet().with_mark(Target(m.SCOPE_ADDRESS, address=1, value="v" * 1_000_000), Kind.PORT),
+    lambda: MarkSet().with_mark(Target(10**5000), Kind.PORT),
+    lambda: MarkSet().with_mark(Target("s" * 1_000_000), Kind.PORT),
+    lambda: MarkSet().at_base(10**5000),
+    lambda: MarkSet().at_base(-(10**5000)),
+    lambda: MarkSet().at_base("b" * 1_000_000),
+])
+def test_hostile_arguments_give_short_parse_errors(call):
+    with pytest.raises(ParseError) as caught:
+        call()
+    assert len(str(caught.value)) < 200
+
+
+def test_lookups_of_hostile_hand_built_targets_find_nothing():
+    for target in (Target(10**5000), Target(m.SCOPE_ADDRESS, address=1, value=-(10**5000)),
+                   Target(m.SCOPE_FIELD, struct="a", name="b", width=10**5000)):
+        assert MarkSet().kind_for(target) is None
+        assert MarkSet().without(target) == MarkSet()

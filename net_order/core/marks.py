@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Hashable, Iterable, List, Optional, Tuple
 
 from .byteorder import to_unsigned
-from .checks import check_names, check_str, is_int
+from .checks import check_names, check_str, describe_value, is_int
 from .errors import ParseError
 from .kinds import Kind, parse_kind
 
@@ -42,6 +42,8 @@ SCOPE_FIELD = "field"
 SCOPE_TYPE = "type"
 SCOPE_ADDRESS = "address"
 _FORMAT_VERSION = 1
+#: A stored format version this large or larger is not printed in error messages.
+_MAX_SHOWN_VERSION = 10**9
 _MAX_ADDRESS = (1 << 64) - 1
 _MAX_VALUE = 0xFFFFFFFF
 _C_KEYWORDS = frozenset({"struct", "union", "class", "typedef", "enum"})
@@ -99,7 +101,7 @@ class Target:
     def for_constant(cls, address: object, value: object, width: int) -> "Target":
         """The 2- or 4-byte constant ``value`` used by the instruction at ``address``."""
         if width not in (2, 4) or isinstance(width, bool):
-            raise ParseError(f"only 2- and 4-byte constants can be marked, not {width!r} bytes")
+            raise ParseError(f"only 2- and 4-byte constants can be marked, got width {describe_value(width)}")
         return cls(SCOPE_ADDRESS, address=_address(address), value=to_unsigned(value, width), width=width)
 
     @property
@@ -118,13 +120,13 @@ class Target:
 
 def _width(width: object) -> int:
     if isinstance(width, bool) or not isinstance(width, int) or width < 0:
-        raise ParseError(f"invalid width {width!r}")
+        raise ParseError(f"invalid width {describe_value(width)}")
     return width
 
 
 def _address(address: object) -> int:
     if isinstance(address, bool) or not isinstance(address, int) or not 0 <= address <= _MAX_ADDRESS:
-        raise ParseError(f"invalid address {address!r}")
+        raise ParseError(f"invalid address {describe_value(address)}")
     return address
 
 
@@ -151,9 +153,9 @@ def _canonical_target(target: object) -> Target:
         return Target.for_type(target.name, target.width)
     if target.scope == SCOPE_ADDRESS:
         if not is_int(target.value) or not 0 <= target.value <= _MAX_VALUE:
-            raise ParseError(f"invalid constant value {target.value!r}")
+            raise ParseError(f"invalid constant value {describe_value(target.value)}")
         return Target(SCOPE_ADDRESS, address=_address(target.address), value=target.value, width=_width(target.width))
-    raise ParseError(f"unknown mark scope {target.scope!r}")
+    raise ParseError(f"unknown mark scope {describe_value(target.scope)}")
 
 
 def _is_type_name(is_type_name: Callable[[str], bool], name: str) -> bool:
@@ -244,7 +246,7 @@ class MarkSet:
         if base is None:
             return self
         if not is_int(base) or not 0 <= base <= _MAX_ADDRESS:
-            raise ParseError(f"invalid image base {base!r}")
+            raise ParseError(f"invalid image base {describe_value(base)}")
         clone = self._copy()
         clone._base = base
         if self._base is None or self._base == base:
@@ -437,8 +439,15 @@ class MarkSet:
         if not isinstance(document, dict):
             raise ParseError("marks must be a JSON object")
         version = document.get("version")
-        if type(version) is not int or version != _FORMAT_VERSION:
-            raise ParseError(f"unsupported marks format version {version!r}")
+        if version is None:
+            raise ParseError("marks have no format version")
+        if type(version) is not int:
+            # Only the type: the value comes from the stored document and can be megabytes long.
+            raise ParseError(f"marks format version must be an integer, got {type(version).__name__}")
+        if version != _FORMAT_VERSION:
+            if abs(version) >= _MAX_SHOWN_VERSION:
+                raise ParseError("unsupported marks format version (out of range)")
+            raise ParseError(f"unsupported marks format version {version}")
         sections = {name: _section(document, name) for name in ("fields", "types", "addresses")}
         if sum(len(items) for items in sections.values()) > MAX_MARKS:
             raise ParseError(f"more than {MAX_MARKS} marks")

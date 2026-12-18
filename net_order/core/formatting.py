@@ -138,10 +138,23 @@ class MemberSlot:
 _SPACE = Piece(ROLE_TEXT, " ")
 
 
+#: The widest int :func:`format_number` writes in decimal.
+_MAX_DECIMAL_BITS = 64
+
+
 def format_number(value: int, decimal: bool = False) -> str:
-    """``443`` in decimal, otherwise hex with a ``0x`` prefix (digits below 10 stay bare)."""
+    """``443`` in decimal, otherwise hex with a ``0x`` prefix (digits below 10 stay bare).
+
+    Decimal text is written only for ints of at most 64 bits; a wider one
+    raises :class:`ParseError` (decimal conversion is quadratic in the
+    number of digits, and Python refuses it beyond 4300 digits).
+    """
     check_int(value, "number")
-    if decimal or 0 <= value < 10:
+    if decimal:
+        if value.bit_length() > _MAX_DECIMAL_BITS:
+            raise ParseError(f"cannot write an int of {value.bit_length()} bits in decimal")
+        return str(value)
+    if 0 <= value < 10:
         return str(value)
     return f"{value:#x}"
 

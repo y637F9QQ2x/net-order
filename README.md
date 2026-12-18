@@ -256,7 +256,7 @@ info and addresses are read in network order, the IPv6 scope id in host order.
 IPv6 addresses are printed in RFC 5952 form (`2001:db8::1`, `::ffff:10.0.0.5`).
 
 ```
-Bytes at 0x404000: 02 00 11 5c 0a 00 00 05 00 00 00 00 00 00 00 00
+Bytes at 0x404000: 02 00 11 5c 0a 00 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 sockaddr_in (16-bit family): AF_INET (2), port 4444, address 10.0.0.5
 Read as network-order values:
   port (2 bytes): 512

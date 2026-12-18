@@ -6,6 +6,7 @@ import enum
 from types import MappingProxyType
 from typing import List, Mapping, NamedTuple, Optional, Tuple
 
+from .checks import describe_value
 from .errors import ParseError
 
 __all__ = ("KIND_ORDER", "Kind", "kind_choices", "kind_from_choice", "parse_kind")
@@ -133,5 +134,5 @@ def kind_choices() -> List[str]:
 def kind_from_choice(index: object) -> Kind:
     """The kind behind a choice index returned by the user interface; ParseError when out of range."""
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(KIND_ORDER):
-        raise ParseError(f"invalid kind choice {index!r}")
+        raise ParseError(f"invalid kind choice {describe_value(index)}")
     return KIND_ORDER[index]

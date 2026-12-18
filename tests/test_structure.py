@@ -324,6 +324,23 @@ def test_readme_documents_commands_settings_kinds_and_rules():
     assert readme.startswith("# Network Order Constants\n")
 
 
+def test_readme_decode_example_is_real_output():
+    """The *Decoding data* example is exactly what the command prints for its bytes.
+
+    The command reads :data:`MAX_DECODE_BYTES` (28) bytes, so the example shows
+    the sockaddr_in of its first line followed by readable zero bytes.
+    """
+    from net_order.core.sockaddr import MAX_DECODE_BYTES, describe_bytes
+
+    section = _read("README.md").split("\n## Decoding data\n", 1)[1].split("\n## ", 1)[0]
+    blocks = re.findall(r"\n```\n(.*?)\n```\n", section, re.DOTALL)
+    assert len(blocks) == 1
+    data = bytes.fromhex("0200115c0a000005") + bytes(MAX_DECODE_BYTES - 8)
+    assert blocks[0].split("\n") == describe_bytes(data, 0x404000, os_name="linux")
+    assert len(blocks[0].split("\n")[0].split(": ", 1)[1].split()) == MAX_DECODE_BYTES == 28
+    assert "Reads 28 bytes" in _read("README.md")
+
+
 def test_readme_credits_prior_art():
     readme = _read("README.md")
     assert "\n## Prior art\n" in readme

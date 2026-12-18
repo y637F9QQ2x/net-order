@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from .checks import describe_value
 from .errors import ParseError
 
 __all__ = (
@@ -34,7 +35,7 @@ SUPPORTED_WIDTHS = (2, 4, 8)
 
 def _check_width(width: object) -> int:
     if isinstance(width, bool) or not isinstance(width, int) or width not in SUPPORTED_WIDTHS:
-        raise ParseError(f"unsupported integer width {width!r} (expected 2, 4 or 8 bytes)")
+        raise ParseError(f"unsupported integer width {describe_value(width)} (expected 2, 4 or 8 bytes)")
     return width
 
 
@@ -55,7 +56,8 @@ def to_unsigned(value: object, width: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ParseError(f"expected an int, got {type(value).__name__}")
     if value < -(1 << (bits - 1)) or value > (1 << bits) - 1:
-        raise ParseError(f"value {value:#x} does not fit in {bits} bits")
+        shown = f"{value:#x}" if value.bit_length() <= 64 else describe_value(value)
+        raise ParseError(f"value {shown} does not fit in {bits} bits")
     return value & ((1 << bits) - 1)
 
 

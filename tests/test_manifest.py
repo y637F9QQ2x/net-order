@@ -82,7 +82,7 @@ def test_descriptions(manifest):
 def test_version_matches_the_package(manifest):
     from net_order import __version__
 
-    assert manifest["version"] == "1.0.3" == __version__
+    assert manifest["version"] == "1.0.4" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
@@ -140,5 +140,10 @@ def test_workflows():
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.13"',
                    "python -m coverage run -m pytest tests/", "python -m coverage report"):
         assert needle in ci, needle
+    # The exact 2-OS x 4-Python matrix: macOS runners are scarce and a cancelled macOS job fails the run.
+    assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    assert "fail-fast: false" in ci
+    assert "macos" not in ci.lower()
     release = _read_bytes(".github/workflows/release.yml").decode("utf-8")
     assert "uses: Vector35/plugin_actions@v1" in release and "workflow_dispatch:" in release

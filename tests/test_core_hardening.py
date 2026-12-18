@@ -32,6 +32,7 @@ from net_order.core import (
     render_composite,
 )
 from net_order.core import marks as m
+from net_order.core.byteorder import mask
 from net_order.core.formatting import MemberSlot, Rendering, convert, family_name, format_number
 from net_order.core.plausibility import passes
 from net_order.core.rules import builtin_field_kind, canonical_struct_names, member_kind
@@ -455,9 +456,12 @@ def test_registry_rejects_bad_keys_and_values():
 
 # --------------------------------------------------------------------------- hostile values everywhere
 
+#: Ints too large for ``repr`` (Python refuses more than 4300 decimal digits).
+HUGE = 10**5000
+
 JUNK = [None, True, False, 0, -1, 2, 4, 1 << 70, 1.5, float("nan"), float("inf"), "", "port", "x" * 300,
         b"\x02\x00\x01\xbb", bytearray(28), [], [1], ["a"], (), ("a",), {}, {"a": 1}, object(), Kind.PORT,
-        Plausibility.OFF, MarkSet(), ConstantContext(), RenderOptions(), MemberSlot("a", 0, 2)]
+        Plausibility.OFF, MarkSet(), ConstantContext(), RenderOptions(), MemberSlot("a", 0, 2), HUGE, -HUGE]
 
 PUBLIC_CALLS = [
     ("bswap", 2), ("bswap16", 1), ("bswap32", 1), ("bswap64", 1), ("htons", 1), ("htonl", 1), ("ntohs", 1),
@@ -497,3 +501,61 @@ def test_mark_set_methods_raise_only_parse_error_for_hostile_values():
         except ParseError:
             pass
     assert MarkSet.from_json(marks.to_json()) == marks
+
+
+# --------------------------------------------------------------------------- ints too large for repr()
+
+
+def test_lenient_calls_return_none_for_huge_ints():
+    assert core.try_unsigned(1, HUGE) is None and core.try_unsigned(1, -HUGE) is None
+    assert core.try_unsigned(HUGE, 2) is None
+    assert decide(1, HUGE, ConstantContext(type_names=("in_port_t",)), MarkSet()) is None
+    assert decide(HUGE, 2, ConstantContext(type_names=("in_port_t",)), MarkSet()) is None
+    assert render(Kind.PORT, 1, HUGE) is None
+    assert convert(Kind.PORT, 1, HUGE) is None
+    assert render_composite([], 0, 1, HUGE) is None
+    assert render_composite([MemberSlot("a", 0, 2), MemberSlot("b", 2, 2, Kind.PORT)], 0, 1, -HUGE) is None
+
+
+@pytest.mark.parametrize("call", [
+    lambda: Target.for_constant(HUGE, 1, 2),
+    lambda: Target.for_constant(1, 1, HUGE),
+    lambda: Target.for_constant(1, HUGE, 2),
+    lambda: Target.for_field("a", "b", -HUGE),
+    lambda: MarkSet().with_mark(Target("address", address=1, value=HUGE), Kind.PORT),
+    lambda: MarkSet().with_mark(Target(HUGE), Kind.PORT),
+    lambda: MarkSet().at_base(HUGE),
+    lambda: core.kind_from_choice(HUGE),
+    lambda: core.kind_from_choice(-HUGE),
+    lambda: format_number(HUGE, True),
+    lambda: format_number(-HUGE, True),
+    lambda: format_number(1 << 64, True),
+    lambda: core.escape_markdown(HUGE),
+    lambda: core.decode_report([HUGE]),
+    lambda: core.decode_report(["fine", -HUGE]),
+    lambda: core.rules_report(MarkSet(), title=HUGE),
+    lambda: RenderOptions(enabled=HUGE),
+    lambda: RenderOptions(builtin_rules=-HUGE),
+    lambda: core.to_unsigned(HUGE, 4),
+    lambda: core.to_unsigned(1, HUGE),
+    lambda: core.bswap(1, HUGE),
+    lambda: mask(HUGE),
+])
+def test_huge_ints_raise_exactly_parse_error_with_a_short_message(call):
+    with pytest.raises(ParseError) as caught:  # ParseError subclasses ValueError: check the exact type
+        call()
+    assert type(caught.value) is ParseError
+    assert len(str(caught.value)) < 200
+
+
+def test_huge_setting_values_become_short_warnings():
+    options, warnings = core.options_from_values({"net_order.enabled": HUGE, "net_order.builtinRules": -HUGE})
+    assert options == RenderOptions()
+    assert len(warnings) == 2 and all(len(warning) < 200 for warning in warnings)
+    assert "an int of 16610 bits" in warnings[0]
+
+
+def test_format_number_still_writes_64_bit_decimals():
+    assert format_number((1 << 64) - 1, True) == "18446744073709551615"
+    assert format_number(-(1 << 63), True) == "-9223372036854775808"
+    assert format_number(1 << 100) == hex(1 << 100)  # hex text is linear in the size: no limit needed

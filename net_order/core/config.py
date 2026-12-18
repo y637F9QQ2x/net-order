@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .checks import describe_value
 from .errors import ParseError
 from .plausibility import Plausibility, parse_plausibility
 
@@ -99,7 +100,7 @@ class RenderOptions:
     def __post_init__(self) -> None:
         for name in ("enabled", "builtin_rules"):
             if not isinstance(getattr(self, name), bool):
-                raise ParseError(f"{name} must be true or false, got {getattr(self, name)!r}")
+                raise ParseError(f"{name} must be true or false, got {describe_value(getattr(self, name))}")
         object.__setattr__(self, "plausibility", parse_plausibility(self.plausibility))
 
 
@@ -109,7 +110,7 @@ def _flag(values: Mapping[str, Any], key: str, default: bool, warnings: List[str
     value = values[key]
     if isinstance(value, bool):
         return value
-    warnings.append(f"{key}: expected true or false, got {value!r}; using {str(default).lower()}")
+    warnings.append(f"{key}: expected true or false, got {describe_value(value)}; using {str(default).lower()}")
     return default
 
 

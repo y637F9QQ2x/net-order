@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Iterable, List, Tuple
 
+from .checks import describe_value
 from .errors import ParseError
 from .kinds import KIND_ORDER
 from .marks import SCOPE_ADDRESS, SCOPE_FIELD, MarkSet
@@ -14,9 +15,21 @@ __all__ = ("decode_report", "escape_markdown", "rules_report")
 _MARKDOWN_SPECIAL = "\\`*_{}[]<>()#+-.!|"
 
 
+def _text(value: object, what: str) -> str:
+    """``str(value)``; ParseError when the conversion fails (an int of more than 4300 digits, for example)."""
+    try:
+        return str(value)
+    except (TypeError, ValueError):
+        raise ParseError(f"cannot convert {what} to text: {describe_value(value)}") from None
+
+
 def escape_markdown(text: object) -> str:
-    """``text`` with every Markdown control character backslash-escaped and newlines flattened."""
-    flat = " ".join(str(text).split())
+    """``text`` with every Markdown control character backslash-escaped and newlines flattened.
+
+    ``text`` is converted with ``str``; a value that cannot be converted
+    raises :class:`ParseError`.
+    """
+    flat = " ".join(_text(text, "the value").split())
     return "".join("\\" + char if char in _MARKDOWN_SPECIAL else char for char in flat)
 
 
@@ -68,12 +81,13 @@ def decode_report(lines: Iterable[str], title: str = "Network-order data") -> st
     """Markdown wrapper for :func:`~net_order.core.sockaddr.describe_bytes` output.
 
     Each line is converted with ``str``; ``lines`` that is not iterable (or is
-    a single string) raises :class:`ParseError`.
+    a single string), and a line that cannot be converted, raise
+    :class:`ParseError`.
     """
     if isinstance(lines, (str, bytes, bytearray)):
         raise ParseError("lines must be a sequence of strings, not a single string")
     try:
-        items = [str(line) for line in lines]
+        items = [_text(line, "a line") for line in lines]
     except TypeError:
         raise ParseError(f"lines must be a sequence of strings, got {type(lines).__name__}") from None
     body = [f"# {escape_markdown(title)}", "", "```"]
