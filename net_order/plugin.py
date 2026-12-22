@@ -30,12 +30,14 @@ from .core.errors import ParseError
 from .core.kinds import KIND_ORDER, Kind, kind_choices, kind_from_choice
 from .core.marks import MarkSet, Target, parse_name_target
 from .core.report import decode_report, rules_report
+from .core.scan import scan_lines
 
 __all__ = [
     "COMMANDS",
     "MENU",
     "cmd_clear_marks",
     "cmd_decode_at_address",
+    "cmd_find_sockaddrs",
     "cmd_mark_at_cursor",
     "cmd_mark_by_name",
     "cmd_show_rules",
@@ -340,6 +342,49 @@ def cmd_decode_at_address(bv: Any, address: int) -> List[str]:
     return lines
 
 
+class _ScanTask(BackgroundTaskThread):
+    """Scans the readable, non-executable segments for embedded socket addresses, off the user interface thread.
+
+    The scan is cancellable and shows its progress.  When it ends, the result
+    is logged (a warning that says "at least" when it was cancelled or the
+    result limit was reached) and, in the user interface, shown as a report.
+    """
+
+    def __init__(self, bv: Any) -> None:
+        super().__init__(f"{TITLE}: scanning for socket addresses", True)
+        self.bv = bv
+        self.lines: Optional[List[str]] = None
+        self.status: Dict[str, Any] = {}
+
+    def _stopped(self) -> bool:
+        return bool(self.cancelled)
+
+    def _scanned(self, done: int, total: int) -> None:
+        percent = 100 * done // total if total else 100
+        self.progress = f"{TITLE}: scanning for socket addresses ({percent}%)"
+
+    def run(self) -> None:
+        try:
+            found = adapter.scan_view(self.bv, stop=self._stopped, on_progress=self._scanned, status=self.status)
+            lines = scan_lines(found, truncated=bool(self.status.get("truncated")),
+                               cancelled=bool(self.status.get("cancelled")), scanned=int(self.status.get("scanned", 0)))
+        except Exception:
+            adapter.log("error", f"scanning for socket addresses failed:\n{traceback.format_exc()}")
+            return
+        self.lines = lines
+        adapter.log("warn" if self.status.get("truncated") else "info", "\n".join(lines))
+        if _ui():
+            self.bv.show_markdown_report("Network Order: embedded socket addresses",
+                                         decode_report(lines, "Embedded socket addresses"), "\n".join(lines))
+
+
+def cmd_find_sockaddrs(bv: Any) -> _ScanTask:
+    """Scan the binary's data for embedded ``sockaddr_in`` and ``sockaddr_in6`` structures (in the background)."""
+    task = _ScanTask(bv)
+    task.start()
+    return task
+
+
 #: ``(context, menu path, description, action, is_valid)`` for every command, in menu order.
 COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], ...] = (
     ("instruction", MENU + "Mark at cursor...",
@@ -356,6 +401,8 @@ COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], .
      "Remove every network-order mark from this binary", cmd_clear_marks, _valid_view),
     ("address", MENU + "Decode network-order data at address",
      "Show the bytes here as a sockaddr, port, IPv4 and IPv6 address", cmd_decode_at_address, _valid_address),
+    ("view", MENU + "Find embedded socket addresses",
+     "Scan the data segments for stored sockaddr_in and sockaddr_in6 structures", cmd_find_sockaddrs, _valid_view),
 )
 
 

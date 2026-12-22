@@ -149,3 +149,41 @@ def test_builtin_rule_rows():
     assert fields == sorted(fields)
     types = [name for scope, name, _ in rows if scope == "type"]
     assert types == sorted(types)
+
+
+@pytest.mark.parametrize("struct", ["MIB_TCPROW", "_MIB_TCPROW", "MIB_TCPROW_LH", "_MIB_TCPROW_LH", "MIB_TCPROW_W2K",
+                                    "MIB_TCPROW2", "MIB_TCPROW_OWNER_PID", "_MIB_TCPROW_OWNER_MODULE"])
+def test_ip_helper_tcp_rows(struct):
+    assert r.builtin_field_kind([struct], "dwLocalAddr") is Kind.IPV4
+    assert r.builtin_field_kind([struct], "dwRemoteAddr") is Kind.IPV4
+    assert r.builtin_field_kind([struct], "dwLocalPort") is Kind.PORT
+    assert r.builtin_field_kind([struct], "dwRemotePort") is Kind.PORT
+    assert r.builtin_field_kind([struct], "dwState") is None
+
+
+def test_ip_helper_and_icmp_rules():
+    for struct in ("MIB_UDPROW", "_MIB_UDPROW_OWNER_PID", "MIB_UDPROW_OWNER_MODULE"):
+        assert r.builtin_field_kind([struct], "dwLocalAddr") is Kind.IPV4
+        assert r.builtin_field_kind([struct], "dwLocalPort") is Kind.PORT
+    for struct in ("MIB_IPNETROW", "MIB_IPNETROW_LH", "_MIB_IPNETROW_W2K"):
+        assert r.builtin_field_kind([struct], "dwAddr") is Kind.IPV4
+    for struct in ("MIB_IPADDRROW", "MIB_IPADDRROW_XP", "_MIB_IPADDRROW_W2K"):
+        assert r.builtin_field_kind([struct], "dwAddr") is Kind.IPV4
+        assert r.builtin_field_kind([struct], "dwMask") is Kind.IPV4
+        assert r.builtin_field_kind([struct], "dwBCastAddr") is None  # holds a flag in practice, not an address
+    for field in ("dwForwardDest", "dwForwardMask", "dwForwardNextHop"):
+        assert r.builtin_field_kind(["_MIB_IPFORWARDROW"], field) is Kind.IPV4
+    assert r.builtin_field_kind(["MIB_IPFORWARDROW"], "dwForwardPolicy") is None
+    assert r.builtin_field_kind(["icmp_echo_reply"], "Address") is Kind.IPV4
+    assert r.builtin_type_kind(["IPAddr"]) is Kind.IPV4 and r.builtin_type_kind(["IPMask"]) is Kind.IPV4
+    assert r.canonical_struct_names(["MIB_TCPROW_LH"]) == (
+        "MIB_TCPROW_LH", "MIB_TCPROW", "MIB_TCPROW_W2K", "_MIB_TCPROW", "_MIB_TCPROW_LH", "_MIB_TCPROW_W2K")
+    # different structures with the same fields stay separate: a mark on one does not reach the other
+    assert "MIB_TCPROW" not in r.canonical_struct_names(["MIB_TCPROW_OWNER_PID"])
+
+
+def test_ip_helper_marks_still_win():
+    marks = MarkSet().with_mark(Target.for_field("MIB_TCPROW", "dwLocalPort"), Kind.HOST)
+    port = FieldRef(("MIB_TCPROW_LH",), "dwLocalPort", 8, 4)
+    assert r.resolve_kind(context(field=port), 0x5C11, marks) is Kind.HOST
+    assert r.resolve_kind(context(field=port), 0x5C11, MarkSet()) is Kind.PORT

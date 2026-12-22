@@ -24,7 +24,8 @@ from net_order.core import (
 )
 from net_order.core.formatting import MemberSlot
 from net_order.core.rules import ConstantContext, FieldRef, MemberInfo, StoreSpan
-from net_order.core.sockaddr import decode_sockaddr
+from net_order.core.scan import find_sockaddrs, scan_lines
+from net_order.core.sockaddr import decode_sockaddr, sanity_notes
 
 ITERATIONS = 2500
 NAMES = ["sockaddr_in", "SOCKADDR_IN", "in_addr", "in6_addr", "tcphdr", "mine", "*", "", "x" * 300, "a\x00b"]
@@ -179,3 +180,69 @@ def test_byte_decoders_raise_only_parse_error():
     for bad in (None, "text", 5, [1, 2]):
         with pytest.raises(ParseError):
             describe_bytes(bad)
+
+
+_SEED_SOCKADDRS = (
+    bytes.fromhex("0200115c0a0000050000000000000000"),
+    bytes.fromhex("100201bbc0a801010000000000000000"),
+    bytes.fromhex("0a0020fb0000000020010db8000000000000000000000001" + "00000000"),
+)
+
+
+def _mutate(rng, data):
+    data = bytearray(data)
+    mode = rng.randrange(4)
+    if mode == 0 and data:  # bit flips
+        for _ in range(rng.randrange(1, 6)):
+            data[rng.randrange(len(data))] ^= 1 << rng.randrange(8)
+    elif mode == 1:  # truncation
+        del data[rng.randrange(len(data) + 1):]
+    elif mode == 2:  # inflated length and family bytes
+        for index in range(min(2, len(data))):
+            data[index] = rng.choice([0, 2, 10, 16, 23, 28, 30, 0xFF])
+    else:  # splice random bytes around the structure
+        data = bytearray(rng.randrange(256) for _ in range(rng.randrange(8))) + data
+        data += bytes(rng.randrange(256) for _ in range(rng.randrange(8)))
+    return bytes(data)
+
+
+def test_scanner_raises_only_parse_error_and_reports_consistent_hits():
+    rng = random.Random(0x1F90)
+    mutations = 0
+    for _ in range(ITERATIONS):
+        data = b"".join(_mutate(rng, rng.choice(_SEED_SOCKADDRS)) for _ in range(rng.randrange(1, 4)))
+        mutations += 1
+        base = rng.choice([0, 0x404000, rng.randrange(1 << 48)])
+        end = rng.choice([None, rng.randrange(len(data) + 4)])
+        limit = rng.randrange(4)
+        found, truncated = find_sockaddrs(data, base, end=end, host_big_endian=rng.random() < 0.3,
+                                          os_name=rng.choice([None, "linux", "windows", "darwin", "openbsd"]),
+                                          limit=limit)
+        assert len(found) <= limit and isinstance(truncated, bool)
+        previous_end = base
+        for item in found:
+            assert item.address >= previous_end  # in order, never overlapping
+            offset = item.address - base
+            assert offset < (len(data) if end is None else min(end, len(data)))
+            window = data[offset:offset + 28]
+            assert sanity_notes(item.sockaddr, window) == []
+            assert 1 <= item.sockaddr.port <= 0xFFFF
+            previous_end = item.address + item.size
+        assert scan_lines(found, truncated=truncated)[0].startswith("Found ")
+    assert mutations >= 2000
+
+
+def test_sanity_notes_raise_only_parse_error():
+    rng = random.Random(0x5A)
+    for _ in range(ITERATIONS):
+        data = _mutate(rng, rng.choice(_SEED_SOCKADDRS))
+        os_name = rng.choice([None, "linux", "darwin"])
+        found = decode_sockaddr(data, os_name=os_name)
+        if found is not None:
+            notes = sanity_notes(found, data)
+            assert all(note.startswith("Note: ") for note in notes)
+            shown = [line for line in describe_bytes(data, os_name=os_name) if line.startswith("Note: ")]
+            assert shown == sanity_notes(found, data[:28])
+    for bad in (None, "x", 5):
+        with pytest.raises(ParseError):
+            sanity_notes(bad, b"")

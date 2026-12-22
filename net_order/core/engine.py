@@ -57,6 +57,8 @@ def decide(
     A mark on the constant itself wins.  Otherwise a store that is wider than
     the field it starts at (a merged store of several members) is rendered
     member by member, and anything else goes through :func:`resolve_kind`.
+    An ``ipv4`` value of 0 is shown as ``htonl(INADDR_ANY)``, also as a
+    member of a merged store.
 
     A value that is not a ``width``-byte integer gives None; a ``context``,
     ``marks`` or ``options`` of the wrong type raises :class:`ParseError`.
@@ -77,7 +79,8 @@ def decide(
         if kind is not None:
             if kind is Kind.HOST:
                 return None
-            return render(kind, unsigned, width, host_big_endian=host_big_endian, plausibility=options.plausibility)
+            return render(kind, unsigned, width, host_big_endian=host_big_endian, plausibility=options.plausibility,
+                          symbolic=True)
     field = context.field
     span = context.span
     if span is not None and field is not None and 0 < field.field_size < int(width):  # type: ignore[call-overload]
@@ -89,8 +92,10 @@ def decide(
             host_big_endian=host_big_endian,
             plausibility=options.plausibility,
             os_name=os_name_or_none(os_name),
+            symbolic=True,
         )
     kind = resolve_kind(context, unsigned, marks, builtin_rules=options.builtin_rules)
     if kind is None or kind is Kind.HOST:
         return None
-    return render(kind, unsigned, width, host_big_endian=host_big_endian, plausibility=options.plausibility)
+    return render(kind, unsigned, width, host_big_endian=host_big_endian, plausibility=options.plausibility,
+                  symbolic=True)

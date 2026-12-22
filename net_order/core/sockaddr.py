@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import FrozenSet, List, Optional, Tuple
 
-from .addresses import format_ipv6, ipv4_from_bytes
+from .addresses import format_ipv6, ipv4_from_bytes, is_plausible_ipv4
 from .checks import os_name_or_none
 from .errors import ParseError
 from .formatting import AF_INET, AF_INET6_BY_OS
@@ -26,12 +26,16 @@ __all__ = (
     "decode_sockaddr",
     "describe_bytes",
     "os_from_platform",
+    "sanity_notes",
 )
 
 LAYOUT_SA_FAMILY = "16-bit family"
 LAYOUT_BSD = "BSD sin_len + 8-bit family"
 #: The longest structure decoded (``sockaddr_in6`` is 28 bytes).
 MAX_DECODE_BYTES = 28
+#: Size of a ``sockaddr_in``; its last 8 bytes (``sin_zero``) are zero in a real one.
+SOCKADDR_IN_SIZE = 16
+_SIN_ZERO = slice(8, SOCKADDR_IN_SIZE)
 _SOCKADDR_IN_LENGTHS = (0, 16)
 _SOCKADDR_IN6_LENGTHS = (0, 28)
 _BSD_FAMILY = ("darwin", "freebsd", "dragonfly", "openbsd", "netbsd")
@@ -133,6 +137,35 @@ def decode_sockaddr(data: object, *, host_big_endian: bool = False, os_name: Opt
     return None
 
 
+def sanity_notes(found: Sockaddr, data: object) -> List[str]:
+    """Reasons why ``found``, decoded from the start of ``data``, is probably not a real destination address.
+
+    A family value alone is weak evidence (``02 00`` is common in any data),
+    so this lists what speaks against it: a ``sockaddr_in`` whose
+    ``sin_zero`` is not zero (checked only when all 16 bytes are there),
+    port 0, and an IPv4 address in ``0.0.0.0/8`` or ``255.255.255.255``.
+    An empty list means nothing was found against it.
+    """
+    if not isinstance(found, Sockaddr):
+        raise ParseError(f"expected a Sockaddr, got {type(found).__name__}")
+    raw = _bytes(data)
+    notes: List[str] = []
+    inet = found.family_name == "AF_INET"
+    if inet and len(raw) >= SOCKADDR_IN_SIZE and any(raw[_SIN_ZERO]):
+        notes.append("Note: sin_zero (bytes 8 to 15) is not zero, so this is probably not a sockaddr_in.")
+    if found.port == 0:
+        notes.append("Note: port 0 is not a usable destination port.")
+    if inet and len(raw) >= 8:
+        address = int.from_bytes(raw[4:8], "big")
+        if address == 0:
+            notes.append("Note: address 0.0.0.0 is INADDR_ANY (any local address), not a remote host.")
+        elif address == 0xFFFFFFFF:
+            notes.append("Note: address 255.255.255.255 is INADDR_BROADCAST (or INADDR_NONE), not a single host.")
+        elif not is_plausible_ipv4(address):
+            notes.append(f"Note: address {found.address} is in 0.0.0.0/8, which is not a valid destination.")
+    return notes
+
+
 def describe_bytes(
     data: object,
     address: Optional[int] = None,
@@ -142,9 +175,10 @@ def describe_bytes(
 ) -> List[str]:
     """Human-readable interpretations of the bytes at ``address``.
 
-    Shows the bytes, a socket address when one starts there, and the first 2,
-    4 and 16 bytes read as a network-order port, IPv4 address and IPv6
-    address (each only when that many bytes are available).
+    Shows the bytes, a socket address when one starts there (followed by any
+    :func:`sanity_notes` against it), and the first 2, 4 and 16 bytes read as
+    a network-order port, IPv4 address and IPv6 address (each only when that
+    many bytes are available).
     """
     raw = _bytes(data)[:MAX_DECODE_BYTES]
     where = f" at {address:#x}" if isinstance(address, int) and not isinstance(address, bool) else ""
@@ -154,6 +188,7 @@ def describe_bytes(
     found = decode_sockaddr(raw, host_big_endian=host_big_endian, os_name=os_name)
     if found is not None:
         lines.append(found.describe())
+        lines.extend(sanity_notes(found, raw))
     else:
         lines.append("No sockaddr_in or sockaddr_in6 family value starts here.")
     lines.append("Read as network-order values:")

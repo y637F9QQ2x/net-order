@@ -45,7 +45,9 @@ from .core.errors import ParseError
 from .core.formatting import ROLE_CLOSE, ROLE_INTEGER, ROLE_NAME, ROLE_OPEN, ROLE_OPERATOR, ROLE_STRING, ROLE_TEXT, Rendering
 from .core.marks import SCOPE_ADDRESS, SCOPE_FIELD, WILDCARD, MarkRegistry, MarkSet, Target
 from .core.plausibility import Plausibility
-from .core.rules import ConstantContext, FieldRef, MemberInfo, StoreSpan, canonical_struct_names
+from .core.kinds import Kind
+from .core.rules import BUILTIN_TYPE_RULES, ConstantContext, FieldRef, MemberInfo, StoreSpan, canonical_struct_names
+from .core.scan import DEFAULT_SCAN_LIMIT, SCAN_OVERLAP, FoundSockaddr, find_sockaddrs
 from .core.sockaddr import MAX_DECODE_BYTES, describe_bytes, os_from_platform
 
 __all__ = [
@@ -57,6 +59,7 @@ __all__ = [
     "OPTIONS",
     "REGISTRY",
     "RENDERER_NAME",
+    "SCAN_CHUNK",
     "accepts_type",
     "constant_context",
     "current_function",
@@ -77,6 +80,8 @@ __all__ = [
     "register_renderer",
     "render_constant",
     "save_marks",
+    "scan_ranges",
+    "scan_view",
     "stored_marks_unreadable",
     "targets_at",
     "type_exists",
@@ -882,6 +887,45 @@ def accepts_type(t: Any) -> bool:
         return False
 
 
+#: Typedef names whose constant 0 may be shown as ``htonl(INADDR_ANY)`` (read-only).
+_IPV4_TYPEDEFS = frozenset(name for name, kind in BUILTIN_TYPE_RULES.items() if kind is Kind.IPV4)
+
+
+def _zero_may_render(instr: Any, constant_type: Any, width: int) -> bool:
+    """Whether a constant 0 is worth a full context lookup: it may be ``htonl(INADDR_ANY)``.
+
+    0 is everywhere, so this is a cheap pre-check: a 4-byte constant typed
+    with a built-in IPv4 typedef (``in_addr_t``, ``IPAddr``...), or one that
+    is assigned to or compared with a structure field (the parent expression,
+    through up to two casts, and its other operand are read; nothing else).
+    """
+    if width != 4:
+        return False
+    if isinstance(constant_type, _NamedTypeReferenceType):
+        try:
+            if str(constant_type.name) in _IPV4_TYPEDEFS:
+                return True
+        except Exception:
+            pass
+    node = instr
+    parent = _parent(node)
+    hops = 0
+    while parent is not None and parent.operation in _CASTS and hops < _MAX_CAST_HOPS:
+        node, parent = parent, _parent(parent)
+        hops += 1
+    if parent is None:
+        return False
+    operation = parent.operation
+    if operation == _OP.HLIL_ASSIGN:
+        target = parent.dest
+    elif operation in _COMPARES:
+        target = parent.right if parent.left.expr_index == node.expr_index else parent.left
+    else:
+        return False
+    target = _strip_casts(target)
+    return target is not None and target.operation in _FIELDS
+
+
 def render_constant(instr: Any, constant_type: Any, value: Any, tokens: Any, precedence: object) -> bool:
     """``render_constant``: emit the network-order form of a constant when a rule matches."""
     try:
@@ -892,7 +936,10 @@ def render_constant(instr: Any, constant_type: Any, value: Any, tokens: Any, pre
         if width not in (2, 4):
             return False
         unsigned = try_unsigned(value, width)
-        if unsigned is None or (unsigned == 0 and options.plausibility is not Plausibility.OFF):
+        if unsigned is None:
+            return False
+        if unsigned == 0 and options.plausibility is not Plausibility.OFF and not _zero_may_render(
+                instr, constant_type, width):
             return False
         context = constant_context(instr, constant_type, width)
         if not context.has_context and not REGISTRY.any_addresses():
@@ -1277,6 +1324,100 @@ def refresh_functions(functions: Iterable[Any], limit: int = MAX_REFRESH, stop: 
         except Exception as exc:
             log("debug", f"could not refresh the function at {start:#x}: {exc}")
     return count
+
+
+#: Bytes read and scanned at a time by :func:`scan_view`.
+SCAN_CHUNK = 1 << 20
+_MAX_ADDRESS = (1 << 64) - 1
+
+
+def _segment_range(segment: Any) -> Optional[Tuple[int, int]]:
+    """``(start, end)`` of the file-backed bytes of a readable, non-executable segment, or None."""
+    try:
+        if not segment.readable or segment.executable:
+            return None
+        start, end, backed = segment.start, segment.end, segment.data_length
+    except Exception:
+        return None
+    for number in (start, end, backed):
+        if isinstance(number, bool) or not isinstance(number, int) or not 0 <= number <= _MAX_ADDRESS:
+            return None
+    end = min(end, start + backed)  # the rest is zero-filled (.bss), never a stored address
+    return (start, end) if end > start else None
+
+
+def scan_ranges(bv: Any) -> List[Tuple[int, int]]:
+    """``(start, end)`` of every readable, non-executable segment of ``bv`` that has bytes in the file."""
+    try:
+        segments = list(bv.segments)
+    except Exception as exc:
+        log("warn", f"could not list the segments: {exc}")
+        return []
+    ranges = [found for found in (_segment_range(segment) for segment in segments) if found is not None]
+    return sorted(set(ranges))
+
+
+def scan_view(bv: Any, limit: int = DEFAULT_SCAN_LIMIT, chunk: int = SCAN_CHUNK,
+              stop: Optional[Callable[[], bool]] = None, on_progress: Optional[Callable[[int, int], None]] = None,
+              status: Optional[Dict[str, Any]] = None) -> List[FoundSockaddr]:
+    """Socket addresses stored in the readable, non-executable segments of ``bv`` (at most ``limit``).
+
+    Each segment is read ``chunk`` bytes at a time (plus the few bytes a
+    structure starting at the end of a chunk needs), so neither memory nor
+    one call into the core grows with the size of the binary.  ``stop`` is
+    polled before each chunk; ``on_progress`` gets the bytes scanned so far
+    and the total.  ``status["scanned"]`` receives the bytes scanned, and
+    ``status["truncated"]`` (plus ``status["cancelled"]`` when ``stop`` ended
+    the scan) is set when results may be missing.
+    """
+    if chunk <= 0:
+        raise ValueError("chunk must be positive")
+    try:
+        big_endian = bv.endianness == Endianness.BigEndian
+    except Exception:
+        big_endian = False
+    try:
+        os_name = os_from_platform(bv.platform.name)
+    except Exception:
+        os_name = None
+    ranges = scan_ranges(bv)
+    total = sum(end - start for start, end in ranges)
+    found: List[FoundSockaddr] = []
+    scanned = 0
+    covered = 0  # end of the last structure reported: later chunks and overlapping segments start after it
+    for start, end in ranges:
+        position = max(start, covered)
+        while position < end:
+            if stop is not None and stop():
+                if status is not None:
+                    status["truncated"] = status["cancelled"] = True
+                    status["scanned"] = scanned
+                return found
+            size = min(chunk, end - position)
+            # A structure reported from the previous chunk may reach into this one; nothing inside it is a start.
+            first = min(max(position, covered), position + size)
+            try:
+                data = bv.read(first, min(position + size + SCAN_OVERLAP, end) - first) or b""
+            except Exception as exc:
+                log("warn", f"could not read {size} byte(s) at {position:#x}: {exc}; they were not scanned")
+                data = b""
+            hits, cut = find_sockaddrs(data, first, end=position + size - first, host_big_endian=big_endian,
+                                       os_name=os_name, limit=max(0, limit - len(found)))
+            for hit in hits:
+                found.append(hit)
+                covered = hit.address + hit.size
+            scanned += size
+            position += size
+            if on_progress is not None:
+                on_progress(scanned, total)
+            if cut:  # a structure beyond ``limit`` exists
+                if status is not None:
+                    status["truncated"] = True
+                    status["scanned"] = scanned
+                return found
+    if status is not None:
+        status["scanned"] = scanned
+    return found
 
 
 def describe_address(bv: Any, address: int) -> List[str]:

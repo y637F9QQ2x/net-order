@@ -125,3 +125,38 @@ def test_describe_bytes_edge_cases():
     assert long[0] == "Bytes: " + " ".join(["00"] * s.MAX_DECODE_BYTES)
     with pytest.raises(ParseError):
         s.describe_bytes(None)
+
+
+def test_describe_bytes_adds_sanity_notes_after_the_sockaddr_line():
+    clean = s.describe_bytes(LINUX_IN, os_name="linux")
+    assert not any(line.startswith("Note:") for line in clean)
+    dirty = bytes.fromhex("02000000ffffffff0102030405060708")
+    lines = s.describe_bytes(dirty, 0x10, os_name="linux")
+    assert lines[1].startswith("sockaddr_in (16-bit family): AF_INET (2), port 0, address 255.255.255.255")
+    assert lines[2:5] == [
+        "Note: sin_zero (bytes 8 to 15) is not zero, so this is probably not a sockaddr_in.",
+        "Note: port 0 is not a usable destination port.",
+        "Note: address 255.255.255.255 is INADDR_BROADCAST (or INADDR_NONE), not a single host.",
+    ]
+    assert lines[5] == "Read as network-order values:"
+    assert len(lines) <= 10
+
+
+def test_sanity_notes_for_each_address_and_short_data():
+    bind_any = bytes.fromhex("0200115c00000000") + bytes(8)
+    found = s.decode_sockaddr(bind_any)
+    assert s.sanity_notes(found, bind_any) == [
+        "Note: address 0.0.0.0 is INADDR_ANY (any local address), not a remote host."]
+    zero_net = bytes.fromhex("0200115c00010203")
+    assert s.sanity_notes(s.decode_sockaddr(zero_net), zero_net) == [
+        "Note: address 0.1.2.3 is in 0.0.0.0/8, which is not a valid destination."]
+    short = bytes.fromhex("0200115c0a00000501")  # 9 bytes: sin_zero is not all there, so it is not judged
+    assert s.sanity_notes(s.decode_sockaddr(short), short) == []
+    assert s.describe_bytes(short)[2] == "Read as network-order values:"
+    six = LINUX_IN6[:2] + bytes(2) + LINUX_IN6[4:]
+    assert s.sanity_notes(s.decode_sockaddr(six, os_name="linux"), six) == [
+        "Note: port 0 is not a usable destination port."]
+    with pytest.raises(ParseError):
+        s.sanity_notes(s.decode_sockaddr(LINUX_IN), "text")
+    with pytest.raises(ParseError):
+        s.sanity_notes(None, LINUX_IN)

@@ -22,6 +22,7 @@ __all__ = (
     "AF_INET",
     "AF_INET6_BY_OS",
     "BITWISE_OR_PRECEDENCE",
+    "INADDR_ANY",
     "MemberSlot",
     "Piece",
     "ROLE_CLOSE",
@@ -53,6 +54,8 @@ ROLE_TEXT = "text"
 BITWISE_OR_PRECEDENCE = 5
 
 AF_INET = 2
+#: How an IPv4 address of 0 is named in a symbolic rendering (``htonl(INADDR_ANY)``).
+INADDR_ANY = "INADDR_ANY"
 #: ``AF_INET6`` differs between operating systems (read-only).
 AF_INET6_BY_OS: Mapping[str, int] = MappingProxyType({
     "linux": 10,
@@ -205,6 +208,18 @@ def convert(kind: Kind, value: object, width: object, *, host_big_endian: bool =
     return None if converted is None else converted[0]
 
 
+def _symbolic(kind: Kind, logical: int, symbolic: bool) -> Optional[Tuple[Piece, ...]]:
+    """``htonl(INADDR_ANY)`` for an IPv4 address of 0 when ``symbolic`` is set, otherwise None.
+
+    Only ``INADDR_ANY`` is named: ``0xffffffff`` is ``INADDR_BROADCAST`` in a
+    store but ``INADDR_NONE`` in a comparison with the result of
+    ``inet_addr``, so it is left to the plausibility filter.
+    """
+    if symbolic and kind is Kind.IPV4 and logical == 0:
+        return _call("htonl", Piece(ROLE_NAME, INADDR_ANY, 0, 4))
+    return None
+
+
 def render(
     kind: Kind,
     value: object,
@@ -212,18 +227,28 @@ def render(
     *,
     host_big_endian: bool = False,
     plausibility: Plausibility = Plausibility.NORMAL,
+    symbolic: bool = False,
 ) -> Optional[Rendering]:
     """Render one constant as ``kind``; None when the kind does not apply or the value is implausible.
 
-    ``kind`` and ``plausibility`` may also be given by their string values
-    (``"port"``, ``"off"``); unknown names raise :class:`ParseError`.
+    With ``symbolic``, an ``ipv4`` value of 0 is shown as ``htonl(INADDR_ANY)``
+    at every plausibility level (binding to any local address is common and
+    meaningful); without it, 0 goes through the plausibility filter like any
+    other value.  ``kind`` and ``plausibility`` may also be given by their
+    string values (``"port"``, ``"off"``); unknown names raise
+    :class:`ParseError`.
     """
     kind = parse_kind(kind)
     level = parse_plausibility(plausibility)
     converted = _convert(kind, value, width, host_big_endian)
-    if converted is None or not passes(kind, converted[0], level):
+    if converted is None:
         return None
     logical, kind_width = converted
+    named = _symbolic(kind, logical, bool(symbolic))
+    if named is not None:
+        return Rendering(kind, named, logical)
+    if not passes(kind, logical, level):
+        return None
     return Rendering(kind, _pieces_for(kind, logical, kind_width), logical)
 
 
@@ -270,6 +295,7 @@ def render_composite(
     host_big_endian: bool = False,
     plausibility: Plausibility = Plausibility.NORMAL,
     os_name: Optional[str] = None,
+    symbolic: bool = False,
 ) -> Optional[Rendering]:
     """Render one wide store that writes several structure members at once.
 
@@ -279,7 +305,9 @@ def render_composite(
     of them) and at least one member has a kind that converts, the value is
     shown member by member: ``AF_INET | htons(4444) << 16``.  Members with a
     zero value and no kind are left out; a network member whose value fails
-    the plausibility filter rejects the whole rendering.
+    the plausibility filter rejects the whole rendering.  With ``symbolic``,
+    an ``ipv4`` member equal to 0 is shown as ``htonl(INADDR_ANY)`` instead
+    of rejecting it (see :func:`render`).
 
     ``slots`` that is not a sequence of :class:`MemberSlot`, a non-int
     ``store_offset`` or an unknown plausibility level raise
@@ -317,9 +345,11 @@ def render_composite(
         if slot.kind is not None and slot.kind.describes(slot.size):
             result = _convert(slot.kind, member_value, slot.size, host_big_endian)
             if result is not None:
-                if not passes(slot.kind, result[0], level):
-                    return None
-                pieces = _pieces_for(slot.kind, result[0], result[1])
+                pieces = _symbolic(slot.kind, result[0], bool(symbolic))
+                if pieces is None:
+                    if not passes(slot.kind, result[0], level):
+                        return None
+                    pieces = _pieces_for(slot.kind, result[0], result[1])
                 converted = True
         if pieces is None and slot.family:
             name = family_name(member_value, os_name)

@@ -1106,3 +1106,183 @@ def test_describe_address():
     assert "port 443" in adapter.describe_address(big, 0)[1]
     broken = bn.BinaryView(data, start=0, endianness=RuntimeError("closed"), platform=bn.Platform(RuntimeError("x")))
     assert "port 443" in adapter.describe_address(broken, 0)[1]
+
+
+# --------------------------------------------------------------------------- INADDR_ANY
+
+
+def s_addr_field(h, t, deref=False):
+    sin_addr = field(h, var(h, "addr", t.sockaddr_in), 4, 2, t.in_addr, size=4)
+    return field(h, sin_addr, 0, 0, t.in_addr_t, size=4)
+
+
+def test_zero_stored_to_an_address_field_is_inaddr_any():
+    bv, func, t = socket_view()
+    h = func.hlil
+    zero = const(h, 0, 4)
+    bn.HighLevelILAssign(h, s_addr_field(h, t), zero)
+    assert render_text(zero) == "htonl(INADDR_ANY)"
+    compared = const(h, 0, 4)
+    bn.HighLevelILCmpE(h, bn.HighLevelILZx(h, s_addr_field(h, t), size=4), compared)
+    assert render_text(compared) == "htonl(INADDR_ANY)"
+    typed = const(h, 0, 4, expr_type=t.in_addr_t)
+    bn.HighLevelILAdd(h, var(h, "x", bn.IntegerType(4)), typed)
+    assert render_text(typed) == "htonl(INADDR_ANY)"
+
+
+def test_zero_fast_path_stays_for_everything_else():
+    bv, func, t = socket_view()
+    h = func.hlil
+    plain = const(h, 0, 4)
+    bn.HighLevelILAdd(h, var(h, "x", bn.IntegerType(4)), plain)
+    assert render_text(plain) is None
+    port_zero = const(h, 0, 2)
+    bn.HighLevelILAssign(h, field(h, var(h, "addr", t.sockaddr_in), 2, 1, t.in_port_t, size=2), port_zero)
+    assert render_text(port_zero) is None  # 2-byte zeros never get a context
+    to_variable = const(h, 0, 4)
+    bn.HighLevelILAssign(h, var(h, "a", t.in_addr_t), to_variable)
+    assert render_text(to_variable) is None  # not a field: the fast path skips it
+    orphan = const(h, 0, 4)
+    assert render_text(orphan) is None
+    other_typedef = const(h, 0, 4, expr_type=bv.define_named_type("DWORD", bn.IntegerType(4)))
+    bn.HighLevelILAdd(h, var(h, "y", bn.IntegerType(4)), other_typedef)
+    assert render_text(other_typedef) is None
+    assert adapter.view_key(bv) not in adapter.REGISTRY  # none of them read the marks
+
+
+def test_zero_pre_check_reads_little():
+    bv, func, t = socket_view()
+    h = func.hlil
+
+    class BadName(bn.NamedTypeReferenceType):
+        @property
+        def name(self):
+            raise RuntimeError("no name")
+
+    weird = BadName(bn.NamedTypeReferenceClass.TypedefNamedTypeClass, "id:x", "x", 4)
+    zero = const(h, 0, 4)
+    assert not adapter._zero_may_render(zero, weird, 4)
+    assert not adapter._zero_may_render(zero, bn.IntegerType(4), 2)
+    cast = const(h, 0, 4)
+    bn.HighLevelILAssign(h, s_addr_field(h, t), bn.HighLevelILZx(h, cast, size=4))
+    assert adapter._zero_may_render(cast, cast.expr_type, 4)
+    left = const(h, 0, 4)
+    bn.HighLevelILCmpNe(h, left, s_addr_field(h, t))
+    assert adapter._zero_may_render(left, left.expr_type, 4)
+    assert render_text(left) == "htonl(INADDR_ANY)"
+
+
+def test_ip_helper_rows_render():
+    bv, func, t = socket_view(platform="windows-x86_64")
+    h = func.hlil
+    row = bn.StructureType([
+        bn.StructureMember(bn.IntegerType(4), "dwState", 0),
+        bn.StructureMember(bn.IntegerType(4), "dwLocalAddr", 4),
+        bn.StructureMember(bn.IntegerType(4), "dwLocalPort", 8),
+        bn.StructureMember(bn.IntegerType(4), "dwRemoteAddr", 12),
+        bn.StructureMember(bn.IntegerType(4), "dwRemotePort", 16),
+    ])
+    tag = bv.define_named_type("_MIB_TCPROW_LH", row)
+    typedef = bv.define_named_type("MIB_TCPROW", tag)
+    port = const(h, 0x5C11, 4)
+    bn.HighLevelILAssign(h, field(h, var(h, "row", typedef), 16, 4, None, size=4), port)
+    assert render_text(port) == "htons(4444)"
+    address = const(h, 0x0500000A, 4)
+    bn.HighLevelILAssign(h, field(h, var(h, "row", typedef), 12, 3, None, size=4), address)
+    assert render_text(address) == 'inet_addr("10.0.0.5")'
+    ipaddr = bv.define_named_type("IPAddr", bn.IntegerType(4))
+    destination = const(h, 0x0100007F, 4, expr_type=ipaddr)
+    bn.HighLevelILAdd(h, var(h, "x", bn.IntegerType(4)), destination)
+    assert render_text(destination) == 'inet_addr("127.0.0.1")'
+
+
+# --------------------------------------------------------------------------- embedded socket addresses
+
+
+C2 = bytes.fromhex("0200115c0a000005") + bytes(8)
+
+
+def scan_view_with(data, segments=None, **kwargs):
+    bv = bn.BinaryView(data, start=0x404000, **kwargs)
+    if segments is not None:
+        bv._segments = segments
+    return bv
+
+
+def test_scan_ranges_keep_readable_data_segments_only():
+    bv = scan_view_with(bytes(0x100), [
+        bn.Segment(0x404000, 0x40, executable=True),
+        bn.Segment(0x404040, 0x40),
+        bn.Segment(0x404080, 0x40, data_length=0x10),
+        bn.Segment(0x4040C0, 0x40, readable=False),
+        bn.Segment(0x404100, 0x40, data_length=0),
+        bn.Segment(0x404040, 0x40),  # listed twice
+    ])
+    assert adapter.scan_ranges(bv) == [(0x404040, 0x404080), (0x404080, 0x404090)]
+
+
+def test_scan_ranges_tolerate_broken_segments():
+    class Broken:
+        @property
+        def readable(self):
+            raise RuntimeError("gone")
+
+    class Odd:
+        readable, executable, start, end, data_length = True, False, -1, 5, 5
+
+    bv = scan_view_with(bytes(16), [Broken(), Odd(), bn.Segment(0x404000, 16)])
+    assert adapter.scan_ranges(bv) == [(0x404000, 0x404010)]
+    bv._segments = RuntimeError("no segments")
+    assert adapter.scan_ranges(bv) == []
+    assert any("could not list the segments" in text for text in logged("warn"))
+
+
+def test_scan_view_finds_structures_across_chunks():
+    data = bytes(30) + C2 + bytes(7) + C2 + bytes(40)
+    bv = scan_view_with(data, platform=bn.Platform("linux-x86_64"))
+    progress = []
+    status = {}
+    found = adapter.scan_view(bv, chunk=32, on_progress=lambda done, total: progress.append((done, total)),
+                              status=status)
+    assert [(item.address, item.sockaddr.port) for item in found] == [(0x404000 + 30, 4444), (0x404000 + 53, 4444)]
+    assert progress[-1] == (len(data), len(data)) and len(progress) == 4
+    assert status == {"scanned": len(data)}
+
+
+def test_scan_view_limit_cancel_and_read_errors():
+    data = (C2 + bytes(4)) * 5
+    bv = scan_view_with(data)
+    status = {}
+    found = adapter.scan_view(bv, limit=2, status=status)
+    assert len(found) == 2 and status["truncated"] and "cancelled" not in status
+    status = {}
+    assert len(adapter.scan_view(bv, limit=5, chunk=20, status=status)) == 5 and "truncated" not in status
+    status = {}
+    assert adapter.scan_view(bv, stop=lambda: True, status=status) == []
+    assert status == {"truncated": True, "cancelled": True, "scanned": 0}
+    bv.read_error = RuntimeError("unreadable")
+    assert adapter.scan_view(bv) == []
+    assert any("could not read" in text and "not scanned" in text for text in logged("warn"))
+    with pytest.raises(ValueError):
+        adapter.scan_view(bv, chunk=0)
+
+
+def test_scan_view_follows_the_target_byte_order_and_os():
+    big = bytes.fromhex("0002115c0a000005") + bytes(8)
+    bv = scan_view_with(bytes(3) + big, endianness=bn.Endianness.BigEndian,
+                        platform=bn.Platform("linux-mips", bn.Architecture("mips32", bn.Endianness.BigEndian)))
+    assert [item.address for item in adapter.scan_view(bv)] == [0x404003]
+    bsd = bytes.fromhex("100201bbc0a80101") + bytes(8)
+    assert [item.sockaddr.port for item in adapter.scan_view(scan_view_with(bsd, platform=bn.Platform("freebsd-x86_64")))] == [443]
+
+    class NoPlatform(bn.BinaryView):
+        @property
+        def platform(self):
+            raise RuntimeError("no platform")
+
+        @property
+        def endianness(self):
+            raise RuntimeError("no endianness")
+
+    bv = NoPlatform(bsd, start=0x404000)
+    assert [item.sockaddr.port for item in adapter.scan_view(bv)] == [443]  # unknown system: every layout

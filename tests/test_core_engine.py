@@ -138,3 +138,40 @@ def test_member_slots():
     aliased = StoreSpan(("SOCKADDR_IN",), 0, HEAD.members)
     assert member_slots(aliased, MarkSet())[1].kind is Kind.PORT
     assert [slot.kind for slot in member_slots(HEAD, MarkSet(), builtin_rules=False)] == [None, None, None]
+
+
+def test_inaddr_any_is_named():
+    marks = MarkSet()
+    for level in Plausibility:
+        options = RenderOptions(plausibility=level)
+        assert text(decide(0, 4, ConstantContext(field=S_ADDR), marks, options)) == "htonl(INADDR_ANY)"
+        assert text(decide(0, 4, ConstantContext(type_names=("in_addr_t",)), marks, options)) == "htonl(INADDR_ANY)"
+        assert text(decide(0, 4, ConstantContext(type_names=("IPAddr",)), marks, options,
+                           host_big_endian=True)) == "htonl(INADDR_ANY)"
+    # other kinds and other special addresses keep the plausibility filter
+    assert decide(0, 2, ConstantContext(field=SIN_PORT), marks) is None
+    assert decide(0, 4, ConstantContext(type_names=("n_long",)), marks) is None
+    assert decide(0xFFFFFFFF, 4, ConstantContext(field=S_ADDR), marks) is None
+    assert decide(0, 4, ConstantContext(field=S_ADDR), marks, RenderOptions(builtin_rules=False)) is None
+    host = MarkSet().with_mark(Target.for_field("in_addr", "s_addr"), Kind.HOST)
+    assert decide(0, 4, ConstantContext(field=S_ADDR), host) is None
+
+
+def test_inaddr_any_from_a_constant_mark():
+    marks = MarkSet().with_mark(Target.for_constant(0x401000, 0, 4), Kind.IPV4)
+    assert text(decide(0, 4, ConstantContext(address=0x401000), marks)) == "htonl(INADDR_ANY)"
+
+
+def test_inaddr_any_in_a_merged_store():
+    span = StoreSpan(("sockaddr_in",), 0, HEAD.members)
+    rendering = decide(int.from_bytes(bytes.fromhex("0200115c00000000"), "little"), 8,
+                       ConstantContext(field=HEAD_FIELD, span=span), MarkSet())
+    assert text(rendering) == "AF_INET | htons(4444) << 16 | htonl(INADDR_ANY) << 32"
+
+
+def test_ip_helper_port_in_a_dword():
+    port = FieldRef(("MIB_TCPROW_OWNER_PID",), "dwRemotePort", 16, 4)
+    address = FieldRef(("_MIB_TCPROW_LH",), "dwRemoteAddr", 12, 4)
+    assert text(decide(0x5C11, 4, ConstantContext(field=port), MarkSet())) == "htons(4444)"
+    assert text(decide(0x0500000A, 4, ConstantContext(field=address), MarkSet())) == 'inet_addr("10.0.0.5")'
+    assert decide(0x15C11, 4, ConstantContext(field=port), MarkSet()) is None  # more than 16 bits: not a port

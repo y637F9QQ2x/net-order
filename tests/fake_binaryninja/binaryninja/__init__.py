@@ -1275,6 +1275,43 @@ class ReferenceSource:
         self.address = address
 
 
+class Segment:
+    """A memory region of a view: ``[start, end)``, of which ``data_length`` bytes come from the file."""
+
+    def __init__(self, start: int, length: int, data_length: Optional[int] = None, readable: bool = True,
+                 writable: bool = False, executable: bool = False) -> None:
+        self._start = start
+        self._end = start + length
+        self._data_length = length if data_length is None else data_length
+        self._readable = readable
+        self._writable = writable
+        self._executable = executable
+
+    @property
+    def start(self) -> int:
+        return self._start
+
+    @property
+    def end(self) -> int:
+        return self._end
+
+    @property
+    def executable(self) -> bool:
+        return self._executable
+
+    @property
+    def writable(self) -> bool:
+        return self._writable
+
+    @property
+    def readable(self) -> bool:
+        return self._readable
+
+    @property
+    def data_length(self) -> int:
+        return self._data_length
+
+
 class BinaryView:
     """``bytearray``-backed view with a type registry, metadata and functions."""
 
@@ -1297,6 +1334,9 @@ class BinaryView:
         self.metadata_error: Optional[Exception] = None
         self.store_error: Optional[Exception] = None
         self.reports: List[Tuple[str, str, str]] = []
+        #: One readable data segment over all bytes unless a test sets its own (an Exception is raised).
+        self._segments: Any = [Segment(start, len(self._data))]
+        self.read_error: Optional[Exception] = None
 
     @property
     def file(self) -> FileMetadata:
@@ -1332,7 +1372,15 @@ class BinaryView:
     def functions(self) -> List[Function]:
         return list(self._functions)
 
+    @property
+    def segments(self) -> List[Segment]:
+        if isinstance(self._segments, Exception):
+            raise self._segments
+        return list(self._segments)
+
     def read(self, addr: int, length: int) -> bytes:
+        if self.read_error is not None:
+            raise self.read_error
         offset = addr - self._start
         if offset < 0 or offset >= len(self._data) or length <= 0:
             return b""

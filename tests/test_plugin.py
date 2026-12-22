@@ -475,3 +475,43 @@ def test_registered_actions_are_wrapped(monkeypatch):
     assert any("cmd_show_rules failed" in text for text in logged("error"))
     bv, func, t = socket_view()
     assert "Network Order" in show.action(bv)
+
+
+def test_find_sockaddrs_command(env):
+    bv, func, t = env
+    data = bytes(5) + bytes.fromhex("0200115c0a000005") + bytes(8 + 11)
+    bv = bn.BinaryView(data, start=0x404000)
+    task = plugin.cmd_find_sockaddrs(bv)
+    assert task.finished and task.can_cancel
+    assert task.lines == [
+        "Found 1 embedded socket address(es) in 32 byte(s) of readable non-code segments.",
+        "0x404005: sockaddr_in (16-bit family): AF_INET (2), port 4444, address 10.0.0.5",
+    ]
+    assert any("0x404005: sockaddr_in" in text for text in logged("info"))
+    assert bv.reports == []  # headless: the log only
+    assert task.progress_history[-1].endswith("(100%)")
+    bn.UI_ENABLED = True
+    plugin.cmd_find_sockaddrs(bv)
+    title, markdown, plain = bv.reports[-1]
+    assert title == "Network Order: embedded socket addresses"
+    assert "# Embedded socket addresses" in markdown and "port 4444" in plain
+
+
+def test_find_sockaddrs_reports_cancellation_and_failures(env, monkeypatch):
+    bv, func, t = env
+    bn.BackgroundTask.cancel_after = 0
+    task = plugin.cmd_find_sockaddrs(bn.BinaryView(bytes(64), start=0x404000))
+    bn.BackgroundTask.cancel_after = None
+    assert task.lines[0].startswith("Found at least 0 ") and "cancelled" in task.lines[0]
+    assert any("cancelled" in text for text in logged("warn"))
+    empty = plugin.cmd_find_sockaddrs(bn.BinaryView(b"", start=0x404000))
+    assert empty.lines == ["Found 0 embedded socket address(es) in 0 byte(s) of readable non-code segments."]
+    assert empty._scanned(0, 0) is None and empty.progress.endswith("(100%)")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("scan exploded")
+
+    monkeypatch.setattr(adapter, "scan_view", broken)
+    failed = plugin.cmd_find_sockaddrs(bv)
+    assert failed.lines is None and failed.finished
+    assert any("scanning for socket addresses failed" in text and "scan exploded" in text for text in logged("error"))

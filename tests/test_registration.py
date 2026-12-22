@@ -26,6 +26,7 @@ EXPECTED_COMMANDS = {
     "Network Order\\Show rules and marks": "view",
     "Network Order\\Clear all marks": "view",
     "Network Order\\Decode network-order data at address": "address",
+    "Network Order\\Find embedded socket addresses": "view",
 }
 
 

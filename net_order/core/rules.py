@@ -150,6 +150,9 @@ BUILTIN_TYPE_RULES: Mapping[str, Kind] = MappingProxyType({
     "le32_t": Kind.LE32,
     "rte_le16_t": Kind.LE16,
     "rte_le32_t": Kind.LE32,
+    # <ipexport.h> (IcmpSendEcho, SendARP)
+    "IPAddr": Kind.IPV4,
+    "IPMask": Kind.IPV4,
 })
 
 #: ``(structure, field)`` pairs that hold network-order values (read-only).
@@ -217,9 +220,41 @@ BUILTIN_FIELD_RULES: Mapping[Tuple[str, str], Kind] = MappingProxyType({
     ("arphdr", "ar_hrd"): Kind.NET16,
     ("arphdr", "ar_pro"): Kind.NET16,
     ("arphdr", "ar_op"): Kind.NET16,
+    # <ipexport.h>: the reply of IcmpSendEcho
+    ("ICMP_ECHO_REPLY", "Address"): Kind.IPV4,
+    # <tcpmib.h>, <udpmib.h>, <ipmib.h> (IP Helper): addresses in network order, ports in network
+    # order in the low 16 bits of a DWORD
+    ("MIB_TCPROW", "dwLocalAddr"): Kind.IPV4,
+    ("MIB_TCPROW", "dwLocalPort"): Kind.PORT,
+    ("MIB_TCPROW", "dwRemoteAddr"): Kind.IPV4,
+    ("MIB_TCPROW", "dwRemotePort"): Kind.PORT,
+    ("MIB_TCPROW2", "dwLocalAddr"): Kind.IPV4,
+    ("MIB_TCPROW2", "dwLocalPort"): Kind.PORT,
+    ("MIB_TCPROW2", "dwRemoteAddr"): Kind.IPV4,
+    ("MIB_TCPROW2", "dwRemotePort"): Kind.PORT,
+    ("MIB_TCPROW_OWNER_PID", "dwLocalAddr"): Kind.IPV4,
+    ("MIB_TCPROW_OWNER_PID", "dwLocalPort"): Kind.PORT,
+    ("MIB_TCPROW_OWNER_PID", "dwRemoteAddr"): Kind.IPV4,
+    ("MIB_TCPROW_OWNER_PID", "dwRemotePort"): Kind.PORT,
+    ("MIB_TCPROW_OWNER_MODULE", "dwLocalAddr"): Kind.IPV4,
+    ("MIB_TCPROW_OWNER_MODULE", "dwLocalPort"): Kind.PORT,
+    ("MIB_TCPROW_OWNER_MODULE", "dwRemoteAddr"): Kind.IPV4,
+    ("MIB_TCPROW_OWNER_MODULE", "dwRemotePort"): Kind.PORT,
+    ("MIB_UDPROW", "dwLocalAddr"): Kind.IPV4,
+    ("MIB_UDPROW", "dwLocalPort"): Kind.PORT,
+    ("MIB_UDPROW_OWNER_PID", "dwLocalAddr"): Kind.IPV4,
+    ("MIB_UDPROW_OWNER_PID", "dwLocalPort"): Kind.PORT,
+    ("MIB_UDPROW_OWNER_MODULE", "dwLocalAddr"): Kind.IPV4,
+    ("MIB_UDPROW_OWNER_MODULE", "dwLocalPort"): Kind.PORT,
+    ("MIB_IPNETROW", "dwAddr"): Kind.IPV4,
+    ("MIB_IPADDRROW", "dwAddr"): Kind.IPV4,
+    ("MIB_IPADDRROW", "dwMask"): Kind.IPV4,
+    ("MIB_IPFORWARDROW", "dwForwardDest"): Kind.IPV4,
+    ("MIB_IPFORWARDROW", "dwForwardMask"): Kind.IPV4,
+    ("MIB_IPFORWARDROW", "dwForwardNextHop"): Kind.IPV4,
 })
 
-#: Other spellings of the structures above (Windows typedefs; read-only).
+#: Other spellings of the structures above (Windows typedefs and structure tags; read-only).
 STRUCT_ALIASES: Mapping[str, str] = MappingProxyType({
     "SOCKADDR_IN": "sockaddr_in",
     "SOCKADDR_IN6": "sockaddr_in6",
@@ -228,6 +263,29 @@ STRUCT_ALIASES: Mapping[str, str] = MappingProxyType({
     "IN_ADDR": "in_addr",
     "IN6_ADDR": "in6_addr",
     "IP_MREQ": "ip_mreq",
+    "icmp_echo_reply": "ICMP_ECHO_REPLY",
+    "_MIB_TCPROW": "MIB_TCPROW",
+    "MIB_TCPROW_LH": "MIB_TCPROW",
+    "_MIB_TCPROW_LH": "MIB_TCPROW",
+    "MIB_TCPROW_W2K": "MIB_TCPROW",
+    "_MIB_TCPROW_W2K": "MIB_TCPROW",
+    "_MIB_TCPROW2": "MIB_TCPROW2",
+    "_MIB_TCPROW_OWNER_PID": "MIB_TCPROW_OWNER_PID",
+    "_MIB_TCPROW_OWNER_MODULE": "MIB_TCPROW_OWNER_MODULE",
+    "_MIB_UDPROW": "MIB_UDPROW",
+    "_MIB_UDPROW_OWNER_PID": "MIB_UDPROW_OWNER_PID",
+    "_MIB_UDPROW_OWNER_MODULE": "MIB_UDPROW_OWNER_MODULE",
+    "_MIB_IPNETROW": "MIB_IPNETROW",
+    "MIB_IPNETROW_LH": "MIB_IPNETROW",
+    "_MIB_IPNETROW_LH": "MIB_IPNETROW",
+    "MIB_IPNETROW_W2K": "MIB_IPNETROW",
+    "_MIB_IPNETROW_W2K": "MIB_IPNETROW",
+    "_MIB_IPADDRROW": "MIB_IPADDRROW",
+    "MIB_IPADDRROW_XP": "MIB_IPADDRROW",
+    "_MIB_IPADDRROW_XP": "MIB_IPADDRROW",
+    "MIB_IPADDRROW_W2K": "MIB_IPADDRROW",
+    "_MIB_IPADDRROW_W2K": "MIB_IPADDRROW",
+    "_MIB_IPFORWARDROW": "MIB_IPFORWARDROW",
 })
 
 #: Address-family members, shown as ``AF_INET`` inside a wide store.

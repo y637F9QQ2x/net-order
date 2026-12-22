@@ -1,7 +1,7 @@
 """Network Order core: pure standard-library logic, no Binary Ninja imports.
 
 Everything the plugin decides (byte swaps, rule matching, marks, formatting,
-plausibility and socket-address decoding) lives here so it can be tested
+plausibility, socket-address decoding and scanning) lives here so it can be tested
 without Binary Ninja.
 """
 
@@ -38,7 +38,8 @@ from .rules import (
     StoreSpan,
     resolve_kind,
 )
-from .sockaddr import Sockaddr, decode_sockaddr, describe_bytes, os_from_platform
+from .scan import FoundSockaddr, find_sockaddrs, scan_lines
+from .sockaddr import Sockaddr, decode_sockaddr, describe_bytes, os_from_platform, sanity_notes
 
 __all__ = (
     "BUILTIN_FIELD_RULES",
@@ -46,6 +47,7 @@ __all__ = (
     "CachedValue",
     "ConstantContext",
     "FieldRef",
+    "FoundSockaddr",
     "KIND_ORDER",
     "Kind",
     "MarkRegistry",
@@ -71,6 +73,7 @@ __all__ = (
     "describe_bytes",
     "escape_markdown",
     "family_name",
+    "find_sockaddrs",
     "format_ipv6",
     "format_number",
     "htonl",
@@ -93,6 +96,8 @@ __all__ = (
     "render_composite",
     "resolve_kind",
     "rules_report",
+    "sanity_notes",
+    "scan_lines",
     "stored_to_logical",
     "to_unsigned",
     "try_unsigned",

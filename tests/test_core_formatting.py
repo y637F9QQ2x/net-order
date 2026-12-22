@@ -223,3 +223,29 @@ def test_composite_rejects_bad_values():
     assert f.render_composite(SOCKADDR_IN, 0, 0x5C110002, 3) is None
     assert f.render_composite(SOCKADDR_IN, 0, "0x5c110002", 4) is None
     assert f.render_composite([], 0, 0x5C110002, 4) is None
+
+
+def test_symbolic_inaddr_any_is_opt_in():
+    rendering = f.render(Kind.IPV4, 0, 4, symbolic=True)
+    assert rendering.text == "htonl(INADDR_ANY)" and rendering.logical == 0 and rendering.kind is Kind.IPV4
+    assert [piece.role for piece in rendering.pieces] == [f.ROLE_NAME, f.ROLE_OPEN, f.ROLE_NAME, f.ROLE_CLOSE]
+    assert f.render(Kind.IPV4, 0, 4, symbolic=True, plausibility=Plausibility.OFF).text == "htonl(INADDR_ANY)"
+    assert f.render(Kind.IPV4, 0, 4) is None
+    assert f.render(Kind.IPV4, 0, 4, plausibility=Plausibility.OFF).text == 'inet_addr("0.0.0.0")'
+    assert f.render(Kind.NET32, 0, 4, symbolic=True) is None
+    assert f.render(Kind.IPV4, 0xFFFFFFFF, 4, symbolic=True) is None
+    assert f.render(Kind.IPV4, 0x0500000A, 4, symbolic=True).text == 'inet_addr("10.0.0.5")'
+
+
+def test_symbolic_inaddr_any_in_a_composite():
+    value = int.from_bytes(bytes.fromhex("0200115c00000000"), "little")
+    assert f.render_composite(SOCKADDR_IN[:3], 0, value, 8, **LE) is None
+    assert f.render_composite(SOCKADDR_IN[:3], 0, value, 8, symbolic=True, **LE).text == (
+        "AF_INET | htons(4444) << 16 | htonl(INADDR_ANY) << 32"
+    )
+    big = int.from_bytes(bytes.fromhex("0002115c00000000"), "big")
+    assert f.render_composite(SOCKADDR_IN[:3], 0, big, 8, symbolic=True, **BE).text == (
+        "AF_INET << 48 | htons(4444) << 32 | htonl(INADDR_ANY)"
+    )
+    port_zero = int.from_bytes(bytes.fromhex("0200000000000000"), "little")
+    assert f.render_composite(SOCKADDR_IN[:3], 0, port_zero, 8, symbolic=True, **LE) is None  # port 0 still rejects

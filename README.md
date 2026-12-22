@@ -47,7 +47,9 @@ see *Prior art* below.
    (*Port*, *IPv4 address*, ...). The function is re-analyzed and shows
    `htons(4444)`.
 3. To unmask a `sockaddr_in` embedded in data, select its first byte and choose
-   *Plugins > Network Order > Decode network-order data at address*.
+   *Plugins > Network Order > Decode network-order data at address*. To find
+   such structures without knowing where they are, choose *Plugins > Network
+   Order > Find embedded socket addresses*.
 
 ## Commands
 
@@ -62,6 +64,7 @@ All commands are under *Plugins > Network Order* and in the command palette.
 | `Show rules and marks` | view | Report of your marks, the kinds and the built-in rules. |
 | `Clear all marks` | view | Removes every mark of the binary (asks first). When the stored marks cannot be read, offers to discard them and keeps a copy (see *Marks*). |
 | `Decode network-order data at address` | address | Reads 28 bytes and shows them as a `sockaddr_in` or `sockaddr_in6` when a family value starts there, and the first 2, 4 and 16 bytes as a network-order port, IPv4 address and IPv6 address. |
+| `Find embedded socket addresses` | view | Scans the readable, non-executable segments for stored `sockaddr_in` and `sockaddr_in6` structures in a cancellable background task and lists them with their addresses (see *Finding socket addresses in data*). |
 
 After a mark changes, the function at the cursor and the functions that
 reference the marked structure or typedef (at most 256) are re-analyzed so open
@@ -122,10 +125,25 @@ Fields:
 | `ethhdr` | `h_proto` | `net16` |
 | `ether_header` | `ether_type` | `net16` |
 | `arphdr` | `ar_hrd`, `ar_pro`, `ar_op` | `net16` |
+| `ICMP_ECHO_REPLY` | `Address` | `ipv4` |
+| `MIB_TCPROW`, `MIB_TCPROW2`, `MIB_TCPROW_OWNER_PID`, `MIB_TCPROW_OWNER_MODULE` | `dwLocalAddr`, `dwRemoteAddr` | `ipv4` |
+| `MIB_TCPROW`, `MIB_TCPROW2`, `MIB_TCPROW_OWNER_PID`, `MIB_TCPROW_OWNER_MODULE` | `dwLocalPort`, `dwRemotePort` | `port` |
+| `MIB_UDPROW`, `MIB_UDPROW_OWNER_PID`, `MIB_UDPROW_OWNER_MODULE` | `dwLocalAddr` | `ipv4` |
+| `MIB_UDPROW`, `MIB_UDPROW_OWNER_PID`, `MIB_UDPROW_OWNER_MODULE` | `dwLocalPort` | `port` |
+| `MIB_IPNETROW` | `dwAddr` | `ipv4` |
+| `MIB_IPADDRROW` | `dwAddr`, `dwMask` | `ipv4` |
+| `MIB_IPFORWARDROW` | `dwForwardDest`, `dwForwardMask`, `dwForwardNextHop` | `ipv4` |
 
 The Windows spellings `SOCKADDR_IN`, `SOCKADDR_IN6`, `SOCKADDR_IN6_LH`,
 `SOCKADDR_IN6_W2KSP1`, `IN_ADDR`, `IN6_ADDR` and `IP_MREQ` are recognized too,
-and so is any typedef of these structures. Your field marks follow the same
+and so is any typedef of these structures. The IP Helper rows (the TCP and UDP
+connection tables of `GetExtendedTcpTable`, `GetUdpTable` and `SetTcpEntry`, the
+ARP, address and route tables) also match their structure tags with a leading
+underscore (`_MIB_TCPROW`) and the versioned spellings `MIB_TCPROW_LH`,
+`MIB_TCPROW_W2K`, `MIB_IPNETROW_LH`, `MIB_IPNETROW_W2K`, `MIB_IPADDRROW_XP` and
+`MIB_IPADDRROW_W2K`; `ICMP_ECHO_REPLY` also matches its tag `icmp_echo_reply`.
+Their port fields are `DWORD`s that hold the port in network order in the low
+16 bits, which the 16-bit `port` kind covers (see *Kinds*). Your field marks follow the same
 spellings: a mark on `SOCKADDR_IN.sin_port` also applies where the structure
 is spelled `sockaddr_in`, and the other way round. A field inside an anonymous
 union (`in_addr.S_un.S_addr` on Windows, `in6_addr.__in6_u.__u6_addr32[i]` on
@@ -139,13 +157,15 @@ Typedefs:
 | `in_addr_t` | `ipv4` |
 | `n_short` | `net16` |
 | `n_long` | `net32` |
+| `IPAddr`, `IPMask` | `ipv4` |
 | `__be16`, `be16`, `be16_t`, `rte_be16_t` | `be16` |
 | `__be32`, `be32`, `be32_t`, `rte_be32_t` | `be32` |
 | `__le16`, `le16`, `le16_t`, `rte_le16_t` | `le16` |
 | `__le32`, `le32`, `le32_t`, `rte_le32_t` | `le32` |
 
 A typedef of a typedef counts as well: values of `typedef in_port_t my_port_t`
-are ports.
+are ports. `IPAddr` and `IPMask` are the Windows address types of the ICMP and
+ARP functions (`IcmpSendEcho`, `IcmpSendEcho2`, `SendARP`).
 
 ### Where a constant is recognized
 
@@ -196,9 +216,9 @@ var_28.__offset(0x0).d = AF_INET | htons(4444) << 16;
 `AF_INET6` is named according to the target's operating system (10 on Linux,
 23 on Windows, 30 on macOS and iOS, 28 on FreeBSD and DragonFly, 24 on OpenBSD
 and NetBSD, 26 on Solaris).
-Members without a kind are shown as hex and left out when they are zero. In a
-context that binds tighter than `|`, the whole expression is put in
-parentheses.
+Members without a kind are shown as hex and left out when they are zero. An
+`ipv4` member equal to 0 is shown as `htonl(INADDR_ANY)`. In a context that
+binds tighter than `|`, the whole expression is put in parentheses.
 
 ## Plausibility filter
 
@@ -207,6 +227,14 @@ parentheses.
 | `normal` (default) | Everything a rule matches except: 0 (it reads the same in both byte orders), ports outside 1-65535, and the IPv4 addresses `0.0.0.0/8` and `255.255.255.255`. |
 | `strict` | `normal`, minus ports that are multiples of 256 and IPv4 addresses in `240.0.0.0/4` or ending in `.0.0.0`. These are what a small host-order number turns into when byte-swapped (`sin_port = 80` without `htons` shows as port 20480), so the value most likely was never in network order. |
 | `off` | Every value a rule matches, including 0. |
+
+At every level, an IPv4 address of 0 is shown as `htonl(INADDR_ANY)` (any
+local address, as in a `bind()` call) when the constant is assigned to or
+compared with an `ipv4` structure field (`addr.sin_addr.s_addr = 0`), or has
+the type of a built-in `ipv4` typedef (`in_addr_t`, `IPAddr`, `IPMask`).
+Other zeros, and `255.255.255.255` (`INADDR_BROADCAST` in a store but
+`INADDR_NONE` when compared with the result of `inet_addr`), follow the table
+above.
 
 ## Settings
 
@@ -254,6 +282,10 @@ layout with a `sin_len` byte followed by an 8-bit family (macOS, FreeBSD,
 OpenBSD, NetBSD). `sin_len` must be 0 or the structure's size. Ports, flow
 info and addresses are read in network order, the IPv6 scope id in host order.
 IPv6 addresses are printed in RFC 5952 form (`2001:db8::1`, `::ffff:10.0.0.5`).
+A family value alone is weak evidence (`02 00` is common in any data), so
+after a decoded socket address the command adds a `Note:` line for what speaks
+against it: a `sockaddr_in` whose `sin_zero` (bytes 8 to 15) is not zero, port
+0, or an IPv4 address in `0.0.0.0/8` or `255.255.255.255`.
 
 ```
 Bytes at 0x404000: 02 00 11 5c 0a 00 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
@@ -264,13 +296,32 @@ Read as network-order values:
   IPv6 address (16 bytes): 200:115c:a00:5::
 ```
 
+## Finding socket addresses in data
+
+`Find embedded socket addresses` scans the readable, non-executable segments
+(only the bytes that come from the file, not the zero-filled rest) for the
+family values of the target's layouts: the 16-bit family in the target's byte
+order, and on macOS, iOS and the BSDs (or when the operating system is not
+known) the `sin_len` layout. A candidate is listed only when it decodes as a
+socket address against which nothing speaks: a `sockaddr_in` needs a zero
+`sin_zero`, a port from 1 to 65535 and an IPv4 address outside `0.0.0.0/8`
+that is not `255.255.255.255`; a `sockaddr_in6` needs a port from 1 to 65535, a
+flow info of 0 and an address other than `::`. The segments are read 1 MiB at
+a time. The task shows its progress and can be cancelled; it lists at most
+1,000 structures, and when it was cancelled or stopped at that limit, the
+result says "at least N" and the log line is a warning. The result is written
+to the log and, in the user interface, shown as a report.
+
 ## Performance
 
 Binary Ninja calls a Python constant renderer for every constant it renders,
 holding the GIL. The renderer accepts only 2- and 4-byte integer types (and
 typedefs of that width) in its type check, skips 0 (unless the plausibility
-filter is off), reads the settings at most once per second and stops before
-touching the binary view when no field, typedef or marked constant can match.
+filter is off) after one look at the expression around it (a 4-byte 0 stored
+to or compared with a structure field, or typed with a built-in `ipv4`
+typedef, may be `htonl(INADDR_ANY)`), reads the settings at most once per
+second and stops before touching the binary view when no field, typedef or
+marked constant can match.
 Disable it with `net_order.enabled` if a very large function renders slowly.
 
 ## Limitations
@@ -295,6 +346,11 @@ Disable it with `net_order.enabled` if a very large function renders slowly.
   name with more than one dot is rejected.
 - Ports and addresses that are computed at run time, or loaded from data, are
   not constants and are not rendered.
+- `Find embedded socket addresses` does not look in executable segments, so a
+  structure stored in a segment that also holds code (common in older ELF
+  files that put `.rodata` in the text segment) is not found; use `Decode
+  network-order data at address` there. Structures built at run time are not
+  in the file and are not found either.
 
 ## Prior art
 
@@ -372,7 +428,9 @@ without any Binary Ninja dependency:
   `Rendering` (typed text pieces) or None.
 - `core.engine.decide(value, width, context, marks, options)`: the whole
   decision for one constant.
-- `core.sockaddr`: `decode_sockaddr` and `describe_bytes`.
+- `core.sockaddr`: `decode_sockaddr`, `describe_bytes` and `sanity_notes`.
+- `core.scan`: `find_sockaddrs`, which finds socket addresses in a block of
+  bytes, and `scan_lines`.
 
 ```python
 from net_order.core import ConstantContext, FieldRef, MarkSet, decide
