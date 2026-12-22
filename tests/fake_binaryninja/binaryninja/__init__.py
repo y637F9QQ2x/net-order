@@ -1403,6 +1403,74 @@ class BinaryView:
         self.reports.append((title, contents, plaintext))
 
 
+class BackgroundTask:
+    """Stand-in task: progress text and cancellation are plain attributes."""
+
+    #: Test hook: ``cancelled`` turns True once it was read this many times (None: never by itself).
+    cancel_after: Optional[int] = None
+
+    def __init__(self, initial_progress_text: str = "", can_cancel: bool = False) -> None:
+        self._progress = initial_progress_text
+        self._can_cancel = can_cancel
+        self._cancelled = False
+        self._finished = False
+        self.progress_history: List[str] = [initial_progress_text]
+        self.cancel_polls = 0
+
+    @property
+    def progress(self) -> str:
+        return self._progress
+
+    @progress.setter
+    def progress(self, value: Any) -> None:
+        self._progress = str(value)
+        self.progress_history.append(self._progress)
+
+    @property
+    def can_cancel(self) -> bool:
+        return self._can_cancel
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    def finish(self) -> None:
+        self._finished = True
+
+    @property
+    def cancelled(self) -> bool:
+        self.cancel_polls += 1
+        limit = BackgroundTask.cancel_after
+        if limit is not None and self._can_cancel and self.cancel_polls > limit:
+            self._cancelled = True
+        return self._cancelled
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+
+class BackgroundTaskThread(BackgroundTask):
+    """Runs the task synchronously in ``start`` (the tests need no threads); ``started`` records each task."""
+
+    started: List["BackgroundTaskThread"] = []
+
+    def __init__(self, initial_progress_text: str = "", can_cancel: bool = False) -> None:
+        super().__init__(initial_progress_text, can_cancel)
+
+    def run(self) -> None:
+        pass
+
+    def start(self) -> None:
+        BackgroundTaskThread.started.append(self)
+        try:
+            self.run()
+        finally:
+            self.finish()
+
+    def join(self, timeout: Optional[float] = None) -> None:
+        return None
+
+
 class BinaryViewType:
     finalized_callbacks: List[Callable[[BinaryView], None]] = []
     initial_analysis_callbacks: List[Callable[[BinaryView], None]] = []
@@ -1434,4 +1502,6 @@ def _reset() -> None:
     ConstantRenderer._registered_renderers = []
     BinaryViewType.finalized_callbacks = []
     BinaryViewType.initial_analysis_callbacks = []
+    BackgroundTaskThread.started = []
+    BackgroundTask.cancel_after = None
     UI_ENABLED = False

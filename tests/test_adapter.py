@@ -843,6 +843,69 @@ def test_address_marks_of_other_views_do_not_leak():
     assert adapter.view_key(bv) in adapter.REGISTRY  # loaded (empty) on the way
 
 
+def test_constant_marks_of_an_evicted_view_still_render_and_the_eviction_is_logged():
+    bv, func, _ = socket_view(session_id=1)
+    adapter.update_marks(bv, lambda marks: marks.with_mark(Target.for_constant(0x401200, 0x0500000A, 4), Kind.IPV4))
+    plain = const(func.hlil, 0x0500000A, 4, address=0x401200)
+    bn.HighLevelILAdd(func.hlil, var(func.hlil, "x", bn.IntegerType(4)), plain)
+    assert render_text(plain) == 'inet_addr("10.0.0.5")'
+    for session in range(2, adapter.REGISTRY.max_views + 2):  # many more views opened in this session
+        adapter.on_view_ready(socket_view(session_id=session)[0])
+    assert adapter.view_key(bv) not in adapter.REGISTRY
+    warnings = [text for text in logged("warn") if "were dropped from memory" in text]
+    assert len(warnings) == 1 and "(1 mark(s))" in warnings[0]  # views without marks are dropped quietly
+    # No loaded view has constant marks any more, yet the evicted view's marks are loaded again and shown.
+    assert render_text(plain) == 'inet_addr("10.0.0.5")'
+    assert adapter.REGISTRY.get(adapter.view_key(bv)).has_addresses
+
+
+def test_functions_for_targets_reports_caps_and_stops_when_asked():
+    bv, func, _ = socket_view()
+    other = bv.add_function(0x403000, "other")
+    for index in range(4):
+        bv.type_refs[f"t{index}"] = [other]
+    targets = [Target.for_type(f"t{index}") for index in range(4)]
+    status, queried = {}, []
+    assert adapter.functions_for_targets(bv, targets, [func], on_query=queried.append, status=status) == [func, other]
+    assert queried == [1, 2, 3, 4] and status == {}
+    status = {}
+    assert adapter.functions_for_targets(bv, targets, [func], max_queries=2, status=status) == [func, other]
+    assert status == {"truncated": True}
+    status = {}
+    assert adapter.functions_for_targets(bv, targets, [func, other], limit=1, status=status) == [func]
+    assert status == {"truncated": True}
+    status, polls = {}, []
+
+    def stop():
+        polls.append(1)
+        return len(polls) > 1
+
+    assert adapter.functions_for_targets(bv, targets, stop=stop, status=status) == [other]
+    assert status == {"truncated": True, "cancelled": True} and len(polls) == 2
+    many = [bv.add_function(0x500000 + index * 0x1000, f"f{index}") for index in range(5)]
+    bv.type_refs["wide"] = many
+    status = {}
+    assert len(adapter.functions_for_targets(bv, [Target.for_type("wide")], limit=3, status=status)) == 3
+    assert status == {"truncated": True}
+    status = {}
+    assert len(adapter.functions_for_target(bv, Target.for_constant(0x500000, 1, 2), limit=0, status=status)) == 0
+    assert status == {"truncated": True}
+
+
+def test_refresh_functions_reports_caps_and_stops_when_asked():
+    bv, func, _ = socket_view()
+    second = bv.add_function(0x403000, "second")
+    status = {}
+    assert adapter.refresh_functions([func, func, second], status=status) == 2 and status == {}
+    status = {}
+    assert adapter.refresh_functions([func, func, second], limit=1, status=status) == 1
+    assert status == {"truncated": True}
+    status = {}
+    assert adapter.refresh_functions([func, second], stop=lambda: True, status=status) == 0
+    assert status == {"truncated": True, "cancelled": True}
+    assert (func.reanalyze_count, second.reanalyze_count) == (2, 1)
+
+
 def test_render_constant_on_a_big_endian_target():
     bv, func, t = socket_view(endianness=bn.Endianness.BigEndian, platform="linux-mips")
     h = func.hlil

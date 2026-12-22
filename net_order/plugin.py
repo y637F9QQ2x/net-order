@@ -9,10 +9,11 @@ from __future__ import annotations
 import functools
 import json
 import traceback
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import binaryninja
 from binaryninja import (
+    BackgroundTaskThread,
     BinaryViewType,
     ChoiceField,
     MessageBoxButtonResult,
@@ -120,16 +121,62 @@ def _valid_address(bv: Any, address: Any) -> bool:
     return bv is not None and isinstance(address, int) and not isinstance(address, bool)
 
 
-def _apply(bv: Any, change: Callable[[MarkSet], MarkSet], targets: Sequence[Target],
-           extra_functions: Sequence[Any] = ()) -> int:
-    """Store a mark change and re-analyze the functions it affects; returns how many.
+class _RefreshTask(BackgroundTaskThread):
+    """Finds and re-analyzes the functions a mark change affects, off the user interface thread.
 
-    The functions are collected with bounded, deduplicated reference queries
-    (see :func:`bn_adapter.functions_for_targets`), so even clearing thousands
-    of marks does little work on the user interface thread.
+    The reference queries and re-analysis requests run in a cancellable
+    background task that shows its progress; when it finishes it logs
+    ``"<summary>; re-analyzing N function(s)"``.  When it was cancelled or a
+    cap may have left functions out, the line is a warning that gives the
+    number found as "at least".
+    """
+
+    def __init__(self, bv: Any, targets: Sequence[Target], extra_functions: Sequence[Any], summary: str) -> None:
+        super().__init__(f"{TITLE}: finding the functions to re-analyze", True)
+        self.bv = bv
+        self.targets = list(targets)
+        self.extra_functions = list(extra_functions)
+        self.summary = summary
+        self.refreshed: Optional[int] = None
+        self.status: Dict[str, Any] = {}
+
+    def _stopped(self) -> bool:
+        return bool(self.cancelled)
+
+    def _queried(self, count: int) -> None:
+        self.progress = f"{TITLE}: finding the functions to re-analyze ({count} quer{'y' if count == 1 else 'ies'})"
+
+    def run(self) -> None:
+        try:
+            functions = adapter.functions_for_targets(self.bv, self.targets, self.extra_functions, stop=self._stopped,
+                                                      on_query=self._queried, status=self.status)
+            self.progress = f"{TITLE}: re-analyzing {len(functions)} function(s)"
+            self.refreshed = adapter.refresh_functions(functions, stop=self._stopped, status=self.status)
+        except Exception:
+            adapter.log("error", f"{self.summary}; re-analyzing the affected functions failed:\n{traceback.format_exc()}")
+            return
+        if self.status.get("truncated"):
+            reason = "the task was cancelled" if self.status.get("cancelled") else "a limit was reached"
+            adapter.log("warn", f"{self.summary}; re-analyzing {self.refreshed} of at least {len(functions)} affected "
+                                f"function(s) ({reason}; any others keep the old rendering until they are re-analyzed)")
+        else:
+            adapter.log("info", f"{self.summary}; re-analyzing {self.refreshed} function(s)")
+
+
+def _apply(bv: Any, change: Callable[[MarkSet], MarkSet], targets: Sequence[Target], summary: str,
+           extra_functions: Sequence[Any] = ()) -> _RefreshTask:
+    """Store a mark change, then re-analyze the functions it affects in a background task; returns the task.
+
+    Storing the marks is quick and happens right away (errors such as the
+    mark limit propagate before anything else runs).  The reference queries
+    and re-analysis can take long on a large database, so :class:`_RefreshTask`
+    runs them, cancellable and with progress, and logs ``summary`` with the
+    number of functions when it finishes.
     """
     adapter.update_marks(bv, change)
-    return adapter.refresh_functions(adapter.functions_for_targets(bv, targets, extra_functions))
+    task = _RefreshTask(bv, targets, extra_functions, summary)
+    task.start()
+    return task
 
 
 # ---------------------------------------------------------------------------
@@ -155,12 +202,11 @@ def cmd_mark_at_cursor(bv: Any, instr: Any) -> Optional[Tuple[Target, Kind]]:
         _error(f"Cannot mark: {exc}")
         return None
     try:
-        refreshed = _apply(bv, lambda marks: marks.with_mark(target, kind), [target],
-                           [adapter.current_function(instr)])
+        _apply(bv, lambda marks: marks.with_mark(target, kind), [target], f"marked {target.label} as {kind.value}",
+               [adapter.current_function(instr)])
     except ParseError as exc:  # for example the mark limit; nothing was saved
         _error(f"Cannot mark: {exc}")
         return None
-    adapter.log("info", f"marked {target.label} as {kind.value}; re-analyzing {refreshed} function(s)")
     return target, kind
 
 
@@ -185,8 +231,8 @@ def cmd_unmark_at_cursor(bv: Any, instr: Any) -> Optional[Target]:
         except ParseError as exc:
             _error(f"Cannot unmark: {exc}")
             return None
-    refreshed = _apply(bv, lambda current: current.without(target), [target], [adapter.current_function(instr)])
-    adapter.log("info", f"unmarked {target.label}; re-analyzing {refreshed} function(s)")
+    _apply(bv, lambda current: current.without(target), [target], f"unmarked {target.label}",
+           [adapter.current_function(instr)])
     return target
 
 
@@ -203,11 +249,10 @@ def cmd_mark_by_name(bv: Any) -> Optional[Tuple[Target, Kind]]:
         _error(f"Cannot mark: {exc}")
         return None
     try:
-        refreshed = _apply(bv, lambda marks: marks.with_mark(target, kind), [target])
+        _apply(bv, lambda marks: marks.with_mark(target, kind), [target], f"marked {target.label} as {kind.value}")
     except ParseError as exc:  # for example the mark limit; nothing was saved
         _error(f"Cannot mark: {exc}")
         return None
-    adapter.log("info", f"marked {target.label} as {kind.value}; re-analyzing {refreshed} function(s)")
     return target, kind
 
 
@@ -227,8 +272,7 @@ def cmd_unmark(bv: Any) -> Optional[Target]:
     except ParseError as exc:
         _error(f"Cannot unmark: {exc}")
         return None
-    refreshed = _apply(bv, lambda marks: marks.without(target), [target])
-    adapter.log("info", f"unmarked {target.label}; re-analyzing {refreshed} function(s)")
+    _apply(bv, lambda marks: marks.without(target), [target], f"unmarked {target.label}")
     return target
 
 
@@ -280,8 +324,7 @@ def cmd_clear_marks(bv: Any) -> int:
         if answer != MessageBoxButtonResult.YesButton:
             return 0
     targets = [target for target, _ in marks.entries()]
-    refreshed = _apply(bv, lambda _current: MarkSet(), targets)
-    adapter.log("info", f"removed {len(targets)} mark(s); re-analyzing {refreshed} function(s)")
+    _apply(bv, lambda _current: MarkSet(), targets, f"removed {len(targets)} mark(s)")
     return len(targets)
 
 

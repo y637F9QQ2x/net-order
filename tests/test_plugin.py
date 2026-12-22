@@ -308,6 +308,90 @@ def test_clearing_many_marks_queries_each_structure_once(env):
     assert stored(bv) == MarkSet()
 
 
+# --------------------------------------------------------------------------- background refresh
+
+
+def test_reference_queries_and_reanalysis_run_in_a_cancellable_background_task(env, monkeypatch):
+    bv, func, _ = env
+    bv.type_refs["s"] = [func]
+    calls = []
+    original = adapter.functions_for_targets
+
+    def recording(*args, **kwargs):
+        calls.append(len(bn.BackgroundTaskThread.started))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "functions_for_targets", recording)
+    bn.queue_response("form", ["struct s.f", KIND_ORDER.index(Kind.PORT)])
+    assert plugin.cmd_mark_by_name(bv)[0] == Target.for_field("s", "f")
+    assert calls == [1]  # queried only from inside the started task
+    (task,) = bn.BackgroundTaskThread.started
+    assert isinstance(task, bn.BackgroundTaskThread) and task.can_cancel and task.finished
+    assert task.progress_history[0].startswith("Network Order: finding the functions")
+    assert any("(1 query)" in text for text in task.progress_history)
+    assert task.progress == "Network Order: re-analyzing 1 function(s)"
+    assert task.refreshed == 1 and func.reanalyze_count == 1
+    assert "marked field s.f as port; re-analyzing 1 function(s)" in logged("info")
+
+
+def test_a_cancelled_refresh_says_at_least(env):
+    bv, func, _ = env
+    functions = [func] + [bv.add_function(0x403000 + index * 0x1000, f"f{index}") for index in range(3)]
+    for index, function in enumerate(functions):
+        bv.type_refs[f"t{index}"] = [function]
+    adapter.update_marks(bv, lambda marks: MarkSet.from_json(json.dumps(
+        {"version": 1, "types": [{"name": f"t{index}", "kind": "port"} for index in range(4)]})))
+    bn.BackgroundTask.cancel_after = 2  # the user cancels while the third query is due
+    assert plugin.cmd_clear_marks(bv) == 4
+    assert stored(bv) == MarkSet()  # the marks themselves are cleared right away
+    assert [function.reanalyze_count for function in functions] == [0, 0, 0, 0]
+    warnings = [text for text in logged("warn") if text.startswith("removed 4 mark(s)")]
+    assert warnings == ["removed 4 mark(s); re-analyzing 0 of at least 2 affected function(s) (the task was "
+                        "cancelled; any others keep the old rendering until they are re-analyzed)"]
+    assert not [text for text in logged("info") if text.startswith("removed 4 mark(s)")]
+
+
+def test_a_capped_refresh_says_at_least(env, monkeypatch):
+    bv, func, _ = env
+    functions = [func] + [bv.add_function(0x403000 + index * 0x1000, f"f{index}") for index in range(4)]
+    bv.type_refs["wide"] = functions
+    original = adapter.functions_for_targets
+    monkeypatch.setattr(adapter, "functions_for_targets", lambda *args, **kwargs: original(*args, limit=3, **kwargs))
+    bn.queue_response("form", ["wide", KIND_ORDER.index(Kind.PORT)])
+    plugin.cmd_mark_by_name(bv)
+    assert sum(function.reanalyze_count for function in functions) == 3
+    assert any(text.startswith("marked type wide as port; re-analyzing 3 of at least 3 affected function(s) (a limit "
+                               "was reached") for text in logged("warn"))
+
+
+def test_a_failing_refresh_is_logged_and_keeps_the_marks(env, monkeypatch):
+    bv, _, _ = env
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("view closed")
+
+    monkeypatch.setattr(adapter, "refresh_functions", explode)
+    bn.queue_response("form", ["my_ip_t", KIND_ORDER.index(Kind.IPV4)])
+    assert plugin.cmd_mark_by_name(bv)[0] == Target.for_type("my_ip_t")
+    assert stored(bv).kind_for(Target.for_type("my_ip_t")) is Kind.IPV4
+    errors = [text for text in logged("error") if "re-analyzing the affected functions failed" in text]
+    assert len(errors) == 1 and "view closed" in errors[0]
+    assert bn.BackgroundTaskThread.started[0].finished
+
+
+def test_a_rejected_mark_starts_no_background_task(env, monkeypatch):
+    bv, _, _ = env
+
+    def refuse(_bv, _change):
+        raise plugin.ParseError("too many marks")
+
+    monkeypatch.setattr(adapter, "update_marks", refuse)
+    bn.queue_response("form", ["my_ip_t", KIND_ORDER.index(Kind.IPV4)])
+    assert plugin.cmd_mark_by_name(bv) is None
+    assert bn.BackgroundTaskThread.started == []
+    assert any("too many marks" in text for text in logged("error"))
+
+
 # --------------------------------------------------------------------------- registration
 
 

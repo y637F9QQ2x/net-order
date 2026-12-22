@@ -495,16 +495,25 @@ class MarkRegistry:
 
     Lookups are lock-free (a dict read); updates replace whole :class:`MarkSet`
     objects under a lock.  At most :attr:`max_views` views are kept; the least
-    recently stored ones are dropped first.
+    recently stored ones are dropped first.  A dropped view is never silent:
+    ``on_evict(key, marks)`` is called for it (outside the lock), and once a
+    view with constant marks was dropped :meth:`any_addresses` stays True
+    until :meth:`clear`, so a renderer keeps looking its marks up and loads
+    them again instead of skipping them.
     """
 
-    def __init__(self, max_views: int = 256) -> None:
+    def __init__(self, max_views: int = 256, *,
+                 on_evict: Optional[Callable[[Hashable, MarkSet], None]] = None) -> None:
         if not is_int(max_views):
             raise ParseError(f"max_views must be an int, got {type(max_views).__name__}")
+        if on_evict is not None and not callable(on_evict):
+            raise ParseError(f"on_evict must be callable, got {type(on_evict).__name__}")
         self.max_views = max(1, max_views)
         self._views: Dict[Hashable, MarkSet] = {}
         self._lock = threading.Lock()
         self._any_addresses = False
+        self._evicted_addresses = False
+        self._on_evict = on_evict
 
     @staticmethod
     def _check(key: object, marks: object) -> None:
@@ -522,18 +531,36 @@ class MarkRegistry:
         except TypeError:  # an unhashable key is never stored
             return None
 
-    def _insert(self, key: Hashable, marks: MarkSet) -> None:
+    def _refresh_any_addresses(self) -> None:
+        self._any_addresses = self._evicted_addresses or any(view.has_addresses for view in self._views.values())
+
+    def _insert(self, key: Hashable, marks: MarkSet) -> List[Tuple[Hashable, MarkSet]]:
         self._views.pop(key, None)
         self._views[key] = marks
+        evicted: List[Tuple[Hashable, MarkSet]] = []
         while len(self._views) > self.max_views:
-            self._views.pop(next(iter(self._views)))
-        self._any_addresses = any(view.has_addresses for view in self._views.values())
+            oldest = next(iter(self._views))
+            evicted.append((oldest, self._views.pop(oldest)))
+        if any(view.has_addresses for _, view in evicted):
+            self._evicted_addresses = True
+        self._refresh_any_addresses()
+        return evicted
+
+    def _notify(self, evicted: List[Tuple[Hashable, MarkSet]]) -> None:
+        if self._on_evict is None:
+            return
+        for key, marks in evicted:
+            try:
+                self._on_evict(key, marks)
+            except Exception:  # a failing callback never undoes or blocks the update
+                continue
 
     def set(self, key: Hashable, marks: MarkSet) -> None:
         """Publish ``marks`` as the marks of view ``key`` (replacing what was there)."""
         self._check(key, marks)
         with self._lock:
-            self._insert(key, marks)
+            evicted = self._insert(key, marks)
+        self._notify(evicted)
 
     def setdefault(self, key: Hashable, marks: MarkSet) -> MarkSet:
         """Store ``marks`` for view ``key`` unless some are stored already; return the stored marks.
@@ -546,8 +573,9 @@ class MarkRegistry:
             current = self._views.get(key)
             if current is not None:
                 return current
-            self._insert(key, marks)
-            return marks
+            evicted = self._insert(key, marks)
+        self._notify(evicted)
+        return marks
 
     def replace(self, key: Hashable, expected: MarkSet, marks: MarkSet) -> MarkSet:
         """Store ``marks`` for view ``key`` unless marks other than ``expected`` are stored; return the stored marks.
@@ -560,8 +588,9 @@ class MarkRegistry:
             current = self._views.get(key)
             if current is not None and current is not expected:
                 return current
-            self._insert(key, marks)
-            return marks
+            evicted = self._insert(key, marks)
+        self._notify(evicted)
+        return marks
 
     def forget(self, key: Hashable) -> None:
         try:
@@ -570,11 +599,12 @@ class MarkRegistry:
             return
         with self._lock:
             self._views.pop(key, None)
-            self._any_addresses = any(view.has_addresses for view in self._views.values())
+            self._refresh_any_addresses()
 
     def clear(self) -> None:
         with self._lock:
             self._views.clear()
+            self._evicted_addresses = False
             self._any_addresses = False
 
     def any_addresses(self) -> bool:

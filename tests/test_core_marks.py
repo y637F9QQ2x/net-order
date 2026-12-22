@@ -326,6 +326,49 @@ def test_registry_evicts_least_recently_stored_views():
     assert MarkRegistry(max_views=0).max_views == 1
 
 
+def test_registry_reports_every_evicted_view_and_keeps_constant_lookups_on():
+    evicted = []
+    registry = MarkRegistry(max_views=2, on_evict=lambda key, marks: evicted.append((key, marks)))
+    constant = MarkSet().with_mark(CONSTANT, Kind.PORT)
+    registry.set("a", constant)
+    registry.set("b", MarkSet())
+    assert evicted == []
+    assert registry.setdefault("c", MarkSet()) == MarkSet()
+    assert evicted == [("a", constant)] and "a" not in registry
+    # No loaded view has constant marks now, but the dropped one did: lookups must not be skipped,
+    # or its constant marks would silently stop rendering instead of being loaded again.
+    assert registry.any_addresses()
+    registry.forget("b")
+    registry.forget("c")
+    assert registry.any_addresses() and len(registry) == 0
+    registry.set("b", MarkSet())
+    registry.set("c", MarkSet())
+    assert registry.replace("d", None, MarkSet()) == MarkSet()
+    assert [key for key, _ in evicted] == ["a", "b"]
+    registry.clear()
+    assert not registry.any_addresses()
+
+
+def test_registry_eviction_without_constant_marks_keeps_the_fast_path():
+    evicted = []
+    registry = MarkRegistry(max_views=1, on_evict=lambda key, marks: evicted.append(key))
+    registry.set("a", MarkSet().with_mark(PORT_FIELD, Kind.PORT))
+    registry.set("b", MarkSet())
+    assert evicted == ["a"] and not registry.any_addresses()
+
+
+def test_registry_survives_a_failing_eviction_callback():
+    def explode(key, marks):
+        raise RuntimeError("logger gone")
+
+    registry = MarkRegistry(max_views=1, on_evict=explode)
+    registry.set("a", MarkSet().with_mark(CONSTANT, Kind.PORT))
+    registry.set("b", MarkSet())  # the update still happens
+    assert "b" in registry and "a" not in registry and registry.any_addresses()
+    with pytest.raises(ParseError):
+        MarkRegistry(on_evict="not callable")
+
+
 def test_registry_is_safe_under_concurrent_updates():
     registry = MarkRegistry(max_views=8)
     errors = []

@@ -135,8 +135,16 @@ _TOKEN_TYPES = {
     ROLE_TEXT: InstructionTextTokenType.TextToken,
 }
 
+def _view_evicted(key: Hashable, marks: MarkSet) -> None:
+    """Registry callback: say so when the cached marks of a view are dropped to stay under the view cap."""
+    if marks:
+        log("warn", f"more than {REGISTRY.max_views} views were opened in this session, so the cached marks of an "
+                    f"older view ({len(marks)} mark(s)) were dropped from memory; they stay in its database and "
+                    f"are loaded again the next time that view is rendered")
+
+
 #: Marks of every open view (see :func:`view_key`).
-REGISTRY = MarkRegistry()
+REGISTRY = MarkRegistry(on_evict=_view_evicted)
 _MARKS_LOCK = threading.RLock()
 _ERRORS = {"count": 0}
 _LAST_WARNINGS: List[Tuple[str, ...]] = [()]
@@ -1140,15 +1148,20 @@ def _collect_referencing_functions(references: Any, functions: List[Any], seen: 
             close()  # frees the core's reference list now instead of at garbage collection
 
 
-def functions_for_target(bv: Any, target: Target, limit: int = MAX_REFRESH) -> List[Any]:
+def functions_for_target(bv: Any, target: Target, limit: int = MAX_REFRESH,
+                         status: Optional[Dict[str, Any]] = None) -> List[Any]:
     """Functions whose rendering a mark on ``target`` may change (best effort, at most ``limit`` distinct ones).
 
     At most ``limit * 8`` code references are read, and reading stops as soon
-    as ``limit`` distinct functions were found.
+    as ``limit`` distinct functions were found.  When ``limit`` may have left
+    functions out, ``status["truncated"]`` is set to True.
     """
     try:
         if target.scope == SCOPE_ADDRESS:
-            return list(bv.get_functions_containing(target.address))[:limit]
+            containing = list(bv.get_functions_containing(target.address))
+            if len(containing) > limit and status is not None:
+                status["truncated"] = True
+            return containing[:limit]
         name = _type_query(target)
         if name is None or limit <= 0:
             return []
@@ -1157,6 +1170,8 @@ def functions_for_target(bv: Any, target: Target, limit: int = MAX_REFRESH) -> L
         for query in _type_queries(name):
             _collect_referencing_functions(bv.get_code_refs_for_type(query, max_items=limit * 8), functions, seen,
                                            limit)
+            if status is not None and len(functions) >= limit:
+                status["truncated"] = True
             if functions:
                 break  # the fallback spelling is only asked when the precise one found nothing
         return functions
@@ -1176,22 +1191,36 @@ def _add_function(found: Dict[Any, Any], function: Any) -> None:
 
 
 def functions_for_targets(bv: Any, targets: Iterable[Target], extra: Iterable[Any] = (), limit: int = MAX_REFRESH,
-                          max_queries: int = MAX_REFRESH * 4) -> List[Any]:
+                          max_queries: int = MAX_REFRESH * 4, stop: Optional[Callable[[], bool]] = None,
+                          on_query: Optional[Callable[[int], None]] = None,
+                          status: Optional[Dict[str, Any]] = None) -> List[Any]:
     """Distinct functions whose rendering a change of the marks on ``targets`` may change.
 
     ``extra`` functions (the one at the cursor) come first.  Each type or
     structure name and each constant address is queried once, at most
     ``max_queries`` queries run, and collecting stops at ``limit`` functions,
-    so clearing thousands of marks stays bounded on the user interface thread.
+    so clearing thousands of marks stays bounded.  A background task passes
+    ``stop`` (polled before each query; True ends the search) and
+    ``on_query`` (called with the number of queries run so far).  When a cap
+    or ``stop`` may have left functions out, ``status["truncated"]`` is set
+    to True (and ``status["cancelled"]`` when ``stop`` ended it).
     """
     found: Dict[Any, Any] = {}
     for function in extra:
         if len(found) >= limit:
+            if status is not None:
+                status["truncated"] = True
             break
         _add_function(found, function)
     queried: Set[Any] = set()
     for target in targets:
         if len(found) >= limit or len(queried) >= max_queries:
+            if status is not None:
+                status["truncated"] = True
+            break
+        if stop is not None and stop():
+            if status is not None:
+                status["truncated"] = status["cancelled"] = True
             break
         if target.scope == SCOPE_ADDRESS:
             key: Any = (SCOPE_ADDRESS, target.address)
@@ -1203,19 +1232,29 @@ def functions_for_targets(bv: Any, targets: Iterable[Target], extra: Iterable[An
         if key in queried:
             continue
         queried.add(key)
-        for function in functions_for_target(bv, target, limit):
+        for function in functions_for_target(bv, target, limit, status):
             if len(found) >= limit:
+                if status is not None:
+                    status["truncated"] = True
                 break
             _add_function(found, function)
+        if on_query is not None:
+            on_query(len(queried))
     return list(found.values())
 
 
-def refresh_functions(functions: Iterable[Any], limit: int = MAX_REFRESH) -> int:
-    """Re-analyze each function once so open views pick up changed marks; returns the count."""
+def refresh_functions(functions: Iterable[Any], limit: int = MAX_REFRESH, stop: Optional[Callable[[], bool]] = None,
+                      status: Optional[Dict[str, Any]] = None) -> int:
+    """Re-analyze each function once so open views pick up changed marks; returns the count.
+
+    ``stop`` is polled before each function (True ends the loop); when it or
+    ``limit`` leaves functions out, ``status["truncated"]`` is set to True
+    (and ``status["cancelled"]`` when ``stop`` ended it).
+    """
     seen = set()
     count = 0
     for function in functions:
-        if function is None or count >= limit:
+        if function is None:
             continue
         try:
             start = function.start
@@ -1223,6 +1262,14 @@ def refresh_functions(functions: Iterable[Any], limit: int = MAX_REFRESH) -> int
             continue
         if start in seen:
             continue
+        if count >= limit:
+            if status is not None:
+                status["truncated"] = True
+            break
+        if stop is not None and stop():
+            if status is not None:
+                status["truncated"] = status["cancelled"] = True
+            break
         seen.add(start)
         try:
             function.reanalyze()
