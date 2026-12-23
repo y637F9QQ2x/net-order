@@ -231,8 +231,10 @@ binds tighter than `|`, the whole expression is put in parentheses.
 At every level, an IPv4 address of 0 is shown as `htonl(INADDR_ANY)` (any
 local address, as in a `bind()` call) when the constant is assigned to or
 compared with an `ipv4` structure field (`addr.sin_addr.s_addr = 0`), or has
-the type of a built-in `ipv4` typedef (`in_addr_t`, `IPAddr`, `IPMask`).
-Other zeros, and `255.255.255.255` (`INADDR_BROADCAST` in a store but
+the type of a built-in `ipv4` typedef (`in_addr_t`, `IPAddr`). A netmask or a
+route destination (`IPMask`, `MIB_IPADDRROW.dwMask`,
+`MIB_IPFORWARDROW.dwForwardMask` and `dwForwardDest`) is never named
+`INADDR_ANY`, since 0 there means no mask bits or the default route. Other zeros, and `255.255.255.255` (`INADDR_BROADCAST` in a store but
 `INADDR_NONE` when compared with the result of `inet_addr`), follow the table
 above.
 
@@ -309,8 +311,12 @@ that is not `255.255.255.255`; a `sockaddr_in6` needs a port from 1 to 65535, a
 flow info of 0 and an address other than `::`. The segments are read 1 MiB at
 a time. The task shows its progress and can be cancelled; it lists at most
 1,000 structures, and when it was cancelled or stopped at that limit, the
-result says "at least N" and the log line is a warning. The result is written
-to the log and, in the user interface, shown as a report.
+result says "at least N" and the log line is a warning. Bytes that cannot be
+read (a failed or short read) are not counted as scanned: the result says
+"at least N" and how many bytes were not scanned. When the operating system is
+not known and a `sin_len` 0 reading overlaps a structure in the target's own
+layout one byte later, the latter is listed. The result is written to the log
+and, in the user interface, shown as a report.
 
 ## Performance
 

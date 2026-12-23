@@ -120,3 +120,35 @@ def test_scan_lines():
             scan_lines(bad)
     with pytest.raises(ParseError):
         scan_lines(found, scanned=None)
+
+
+def test_unknown_os_prefers_a_native_sockaddr_over_a_shadowing_bsd_one():
+    # "00 02" one byte before a little-endian sockaddr_in also decodes as a BSD sin_len 0 layout
+    # (port 0x11 and address 92.10.1.2 here); the real structure starts one byte later.
+    native = struct.pack("<H", 2) + struct.pack("!H", 4444) + socket.inet_aton("10.1.2.0") + bytes(8)
+    data = b"\x00" + native + bytes(4)
+    found, truncated = find_sockaddrs(data, 0x1000)
+    assert not truncated
+    assert addresses(found) == [(0x1001, 4444, "10.1.2.0", 16)]
+    assert found[0].sockaddr.layout == "16-bit family"
+    # on a BSD-family system the sin_len layout is the native one and stays
+    assert find_sockaddrs(data, 0x1000, os_name="freebsd")[0][0].address == 0x1000
+    # a shadowed start at the end of a block is left to the next block
+    assert find_sockaddrs(data, 0x1000, end=1) == ([], False)
+    # a real BSD structure with sin_len 0 is kept when nothing native follows it
+    bsd_zero_len = bytes([0, 2]) + struct.pack("!H", 443) + socket.inet_aton("192.168.1.1") + bytes(8)
+    assert addresses(find_sockaddrs(bsd_zero_len)[0]) == [(0, 443, "192.168.1.1", 16)]
+
+
+def test_scan_lines_reports_unread_bytes():
+    found, _ = find_sockaddrs(b"\xcc" + C2, 0x404000, os_name="linux")
+    lines = scan_lines(found, scanned=17, unread=64)
+    assert lines[0] == ("Found at least 1 embedded socket address(es) in 17 byte(s) of readable non-code segments. "
+                        "64 byte(s) could not be read and were not scanned.")
+    assert scan_lines([], unread=64)[0].startswith("Found at least 0 ")
+    assert scan_lines(found, scanned=17, unread=0) == scan_lines(found, scanned=17)
+    both = scan_lines([], cancelled=True, unread=3)[0]
+    assert "cancelled" in both and "3 byte(s) could not be read" in both
+    for bad in (None, -1, 1.5):
+        with pytest.raises(ParseError):
+            scan_lines(found, unread=bad)

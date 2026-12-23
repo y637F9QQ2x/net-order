@@ -175,3 +175,34 @@ def test_ip_helper_port_in_a_dword():
     assert text(decide(0x5C11, 4, ConstantContext(field=port), MarkSet())) == "htons(4444)"
     assert text(decide(0x0500000A, 4, ConstantContext(field=address), MarkSet())) == 'inet_addr("10.0.0.5")'
     assert decide(0x15C11, 4, ConstantContext(field=port), MarkSet()) is None  # more than 16 bits: not a port
+
+
+def test_masks_and_route_destinations_are_not_inaddr_any():
+    # A netmask of 0 or a default-route destination of 0 is not a bind to any local address.
+    marks = MarkSet()
+    contexts = [
+        ConstantContext(field=FieldRef(("MIB_IPFORWARDROW",), "dwForwardMask", 4, 4)),
+        ConstantContext(field=FieldRef(("_MIB_IPFORWARDROW",), "dwForwardDest", 0, 4)),
+        ConstantContext(field=FieldRef(("MIB_IPADDRROW_XP",), "dwMask", 8, 4)),
+        ConstantContext(type_names=("IPMask",)),
+    ]
+    for context in contexts:
+        assert decide(0, 4, context, marks) is None, context
+        assert text(decide(0, 4, context, marks, RenderOptions(plausibility=Plausibility.OFF))) == \
+            'inet_addr("0.0.0.0")', context
+        assert text(decide(0x00FFFFFF, 4, context, marks)) == 'inet_addr("255.255.255.0")', context
+    # a constant mark on such a field does not name it either
+    marked = MarkSet().with_mark(Target.for_constant(0x401000, 0, 4), Kind.IPV4)
+    assert decide(0, 4, ConstantContext(address=0x401000, field=contexts[0].field), marked) is None
+    # the address fields of the same structures still are
+    for field in (FieldRef(("MIB_IPFORWARDROW",), "dwForwardNextHop", 8, 4), FieldRef(("MIB_IPADDRROW",), "dwAddr", 0, 4)):
+        assert text(decide(0, 4, ConstantContext(field=field), marks)) == "htonl(INADDR_ANY)"
+    # a merged store covering a mask does not name a zero mask
+    route = StoreSpan(("MIB_IPFORWARDROW",), 0, (MemberInfo("dwForwardDest", 0, 4), MemberInfo("dwForwardMask", 4, 4)))
+    assert decide(0, 8, ConstantContext(field=FieldRef(("MIB_IPFORWARDROW",), "dwForwardDest", 0, 4), span=route),
+                  marks) is None
+    row = StoreSpan(("MIB_IPADDRROW",), 4, (MemberInfo("dwAddr", 0, 4), MemberInfo("dwIndex", 4, 4),
+                                             MemberInfo("dwMask", 8, 4)))
+    index = ConstantContext(field=FieldRef(("MIB_IPADDRROW",), "dwIndex", 4, 4), span=row)
+    assert decide(3, 8, index, marks) is None  # dwIndex 3, dwMask 0: the zero mask is not INADDR_ANY
+    assert text(decide(3 | 0x00FFFFFF << 32, 8, index, marks)) == '3 | inet_addr("255.255.255.0") << 32'

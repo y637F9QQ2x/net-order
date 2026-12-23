@@ -346,8 +346,8 @@ class _ScanTask(BackgroundTaskThread):
     """Scans the readable, non-executable segments for embedded socket addresses, off the user interface thread.
 
     The scan is cancellable and shows its progress.  When it ends, the result
-    is logged (a warning that says "at least" when it was cancelled or the
-    result limit was reached) and, in the user interface, shown as a report.
+    is logged (a warning that says "at least" when it was cancelled, the
+    result limit was reached or bytes could not be read) and, in the user interface, shown as a report.
     """
 
     def __init__(self, bv: Any) -> None:
@@ -367,12 +367,13 @@ class _ScanTask(BackgroundTaskThread):
         try:
             found = adapter.scan_view(self.bv, stop=self._stopped, on_progress=self._scanned, status=self.status)
             lines = scan_lines(found, truncated=bool(self.status.get("truncated")),
-                               cancelled=bool(self.status.get("cancelled")), scanned=int(self.status.get("scanned", 0)))
+                               cancelled=bool(self.status.get("cancelled")), scanned=int(self.status.get("scanned", 0)),
+                               unread=int(self.status.get("unread", 0)))
         except Exception:
             adapter.log("error", f"scanning for socket addresses failed:\n{traceback.format_exc()}")
             return
         self.lines = lines
-        adapter.log("warn" if self.status.get("truncated") else "info", "\n".join(lines))
+        adapter.log("warn" if self.status.get("truncated") or self.status.get("unread") else "info", "\n".join(lines))
         if _ui():
             self.bv.show_markdown_report("Network Order: embedded socket addresses",
                                          decode_report(lines, "Embedded socket addresses"), "\n".join(lines))

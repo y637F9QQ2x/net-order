@@ -23,6 +23,7 @@ from .checks import check_int, os_name_or_none
 from .errors import ParseError
 from .formatting import AF_INET
 from .sockaddr import (
+    LAYOUT_BSD,
     MAX_DECODE_BYTES,
     SOCKADDR_IN_SIZE,
     Sockaddr,
@@ -93,6 +94,20 @@ def _accept(found: Sockaddr, window: bytes) -> Optional[int]:
     return _SOCKADDR_IN6_SIZE if len(window) >= _SOCKADDR_IN6_SIZE else SOCKADDR_IN6_MIN_SIZE
 
 
+def _shadows_native(raw: bytes, offset: int, found: Sockaddr, host_big_endian: bool, os_name: Optional[str]) -> bool:
+    """Whether ``found`` at ``offset`` is a ``sin_len`` 0 reading of the byte before a native structure.
+
+    When the operating system is not known, ``00 02`` one byte before a
+    little-endian ``02 00`` family also decodes in the BSD layout.  The native
+    structure at ``offset + 1`` is preferred when it passes as well.
+    """
+    if os_name is not None or found.layout != LAYOUT_BSD or raw[offset] != 0:
+        return False
+    window = raw[offset + 1:offset + 1 + MAX_DECODE_BYTES]
+    native = decode_sockaddr(window, host_big_endian=host_big_endian, os_name=os_name)
+    return native is not None and native.layout != LAYOUT_BSD and _accept(native, window) is not None
+
+
 def _candidates(raw: bytes, prefixes: FrozenSet[bytes], end: int) -> Iterator[int]:
     """Offsets below ``end`` where one of the 2-byte ``prefixes`` starts, in increasing order.
 
@@ -151,7 +166,7 @@ def find_sockaddrs(
         if found is None:
             continue
         size = _accept(found, window)
-        if size is None:
+        if size is None or _shadows_native(raw, offset, found, host_big_endian, os_name):
             continue
         if len(results) >= limit:
             return results, True
@@ -160,11 +175,13 @@ def find_sockaddrs(
     return results, False
 
 
-def scan_lines(found: object, *, truncated: bool = False, cancelled: bool = False, scanned: int = 0) -> List[str]:
+def scan_lines(found: object, *, truncated: bool = False, cancelled: bool = False, scanned: int = 0,
+               unread: int = 0) -> List[str]:
     """Plain-text lines that list the socket addresses ``found`` (for the log and the report).
 
     The first line counts them ("at least N" when ``truncated`` or
-    ``cancelled``); each further line is ``0x404000: sockaddr_in (...): ...``.
+    ``cancelled``, or when ``unread`` bytes could not be read and were not
+    scanned); each further line is ``0x404000: sockaddr_in (...): ...``.
     """
     if isinstance(found, (str, bytes, bytearray)):
         raise ParseError("found must be a sequence of FoundSockaddr")
@@ -176,12 +193,17 @@ def scan_lines(found: object, *, truncated: bool = False, cancelled: bool = Fals
         if not isinstance(item, FoundSockaddr):
             raise ParseError(f"found must contain FoundSockaddr objects, got {type(item).__name__}")
     check_int(scanned, "scanned byte count")
-    count = f"at least {len(items)}" if truncated or cancelled else str(len(items))
+    check_int(unread, "unread byte count")
+    if unread < 0:
+        raise ParseError("the unread byte count must not be negative")
+    count = f"at least {len(items)}" if truncated or cancelled or unread else str(len(items))
     head = f"Found {count} embedded socket address(es) in {scanned} byte(s) of readable non-code segments."
     if cancelled:
         head += " The scan was cancelled before the end."
     elif truncated:
         head += f" The list stops at {len(items)}; more may exist."
+    if unread:
+        head += f" {unread} byte(s) could not be read and were not scanned."
     lines = [head]
     lines.extend(f"{item.address:#x}: {item.sockaddr.describe()}" for item in items)
     return lines

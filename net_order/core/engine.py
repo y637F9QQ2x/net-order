@@ -17,6 +17,7 @@ from .rules import (
     StoreSpan,
     _check_marks,
     canonical_struct_names,
+    inaddr_any_applies,
     member_kind,
     resolve_kind,
 )
@@ -42,6 +43,21 @@ def member_slots(span: StoreSpan, marks: MarkSet, *, builtin_rules: bool = True)
     ]
 
 
+def _inaddr_any(context: ConstantContext, width: int) -> bool:
+    """Whether an ``ipv4`` 0 in ``context`` may be shown as ``htonl(INADDR_ANY)`` (not in a netmask or route)."""
+    field = context.field
+    if field is not None and not inaddr_any_applies(field.struct_names, field.field_name, ()):
+        return False
+    span = context.span
+    if span is not None:
+        end = span.offset + width
+        for member in span.members:
+            if member.offset < end and member.offset + member.size > span.offset and not inaddr_any_applies(
+                    span.struct_names, member.name, member.type_names):
+                return False
+    return inaddr_any_applies((), None, context.type_names)
+
+
 def decide(
     value: object,
     width: object,
@@ -58,7 +74,8 @@ def decide(
     the field it starts at (a merged store of several members) is rendered
     member by member, and anything else goes through :func:`resolve_kind`.
     An ``ipv4`` value of 0 is shown as ``htonl(INADDR_ANY)``, also as a
-    member of a merged store.
+    member of a merged store, except in a netmask or route destination
+    (:func:`inaddr_any_applies`).
 
     A value that is not a ``width``-byte integer gives None; a ``context``,
     ``marks`` or ``options`` of the wrong type raises :class:`ParseError`.
@@ -74,13 +91,14 @@ def decide(
     if unsigned is None:
         return None
     host_big_endian = bool(host_big_endian)
+    symbolic = _inaddr_any(context, int(width))  # type: ignore[call-overload]
     if context.address is not None:
         kind = marks.address_kind(context.address, unsigned)
         if kind is not None:
             if kind is Kind.HOST:
                 return None
             return render(kind, unsigned, width, host_big_endian=host_big_endian, plausibility=options.plausibility,
-                          symbolic=True)
+                          symbolic=symbolic)
     field = context.field
     span = context.span
     if span is not None and field is not None and 0 < field.field_size < int(width):  # type: ignore[call-overload]
@@ -92,10 +110,10 @@ def decide(
             host_big_endian=host_big_endian,
             plausibility=options.plausibility,
             os_name=os_name_or_none(os_name),
-            symbolic=True,
+            symbolic=symbolic,
         )
     kind = resolve_kind(context, unsigned, marks, builtin_rules=options.builtin_rules)
     if kind is None or kind is Kind.HOST:
         return None
     return render(kind, unsigned, width, host_big_endian=host_big_endian, plausibility=options.plausibility,
-                  symbolic=True)
+                  symbolic=symbolic)

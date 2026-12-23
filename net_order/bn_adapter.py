@@ -1347,14 +1347,23 @@ def _segment_range(segment: Any) -> Optional[Tuple[int, int]]:
 
 
 def scan_ranges(bv: Any) -> List[Tuple[int, int]]:
-    """``(start, end)`` of every readable, non-executable segment of ``bv`` that has bytes in the file."""
+    """``(start, end)`` of every readable, non-executable segment of ``bv`` that has bytes in the file.
+
+    Overlapping ranges are merged, so no byte is scanned (or counted) twice.
+    """
     try:
         segments = list(bv.segments)
     except Exception as exc:
         log("warn", f"could not list the segments: {exc}")
         return []
-    ranges = [found for found in (_segment_range(segment) for segment in segments) if found is not None]
-    return sorted(set(ranges))
+    ranges: List[Tuple[int, int]] = []
+    for start, end in sorted(set(found for found in (_segment_range(segment) for segment in segments)
+                                 if found is not None)):
+        if ranges and start < ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+        else:
+            ranges.append((start, end))
+    return ranges
 
 
 def scan_view(bv: Any, limit: int = DEFAULT_SCAN_LIMIT, chunk: int = SCAN_CHUNK,
@@ -1365,10 +1374,13 @@ def scan_view(bv: Any, limit: int = DEFAULT_SCAN_LIMIT, chunk: int = SCAN_CHUNK,
     Each segment is read ``chunk`` bytes at a time (plus the few bytes a
     structure starting at the end of a chunk needs), so neither memory nor
     one call into the core grows with the size of the binary.  ``stop`` is
-    polled before each chunk; ``on_progress`` gets the bytes scanned so far
-    and the total.  ``status["scanned"]`` receives the bytes scanned, and
+    polled before each chunk; ``on_progress`` gets the bytes done so far
+    (scanned or unread) and the total.  ``status["scanned"]`` receives the
+    bytes scanned (up to the first structure beyond ``limit`` when the limit
+    stopped the scan), ``status["unread"]`` the bytes that could not be read
+    (a failed or short read; absent when there were none), and
     ``status["truncated"]`` (plus ``status["cancelled"]`` when ``stop`` ended
-    the scan) is set when results may be missing.
+    the scan) is set when the scan ended early.
     """
     if chunk <= 0:
         raise ValueError("chunk must be positive")
@@ -1383,7 +1395,7 @@ def scan_view(bv: Any, limit: int = DEFAULT_SCAN_LIMIT, chunk: int = SCAN_CHUNK,
     ranges = scan_ranges(bv)
     total = sum(end - start for start, end in ranges)
     found: List[FoundSockaddr] = []
-    scanned = 0
+    scanned = unread = 0
     covered = 0  # end of the last structure reported: later chunks and overlapping segments start after it
     for start, end in ranges:
         position = max(start, covered)
@@ -1391,33 +1403,54 @@ def scan_view(bv: Any, limit: int = DEFAULT_SCAN_LIMIT, chunk: int = SCAN_CHUNK,
             if stop is not None and stop():
                 if status is not None:
                     status["truncated"] = status["cancelled"] = True
-                    status["scanned"] = scanned
+                    _scan_status(status, scanned, unread)
                 return found
             size = min(chunk, end - position)
             # A structure reported from the previous chunk may reach into this one; nothing inside it is a start.
             first = min(max(position, covered), position + size)
+            wanted = position + size - first  # bytes of this chunk to read; those before ``first`` are covered
             try:
                 data = bv.read(first, min(position + size + SCAN_OVERLAP, end) - first) or b""
             except Exception as exc:
-                log("warn", f"could not read {size} byte(s) at {position:#x}: {exc}; they were not scanned")
+                log("warn", f"could not read {wanted} byte(s) at {first:#x}: {exc}; they were not scanned")
                 data = b""
-            hits, cut = find_sockaddrs(data, first, end=position + size - first, host_big_endian=big_endian,
-                                       os_name=os_name, limit=max(0, limit - len(found)))
+            else:
+                if len(data) < wanted:
+                    log("warn", f"short read at {first:#x}: {len(data)} of {wanted} byte(s); "
+                                f"the other {wanted - len(data)} were not scanned")
+            got = min(len(data), wanted)
+            remaining = max(0, limit - len(found))
+            # One more than the limit allows: the first structure beyond it shows where the scan stopped.
+            hits, _ = find_sockaddrs(data, first, end=got, host_big_endian=big_endian, os_name=os_name,
+                                     limit=remaining + 1)
+            if len(hits) > remaining:  # a structure beyond ``limit`` exists
+                stopped = hits[remaining].address
+                for hit in hits[:remaining]:
+                    found.append(hit)
+                scanned += stopped - position
+                if on_progress is not None:
+                    on_progress(scanned + unread, total)
+                if status is not None:
+                    status["truncated"] = True
+                    _scan_status(status, scanned, unread)
+                return found
             for hit in hits:
                 found.append(hit)
                 covered = hit.address + hit.size
-            scanned += size
+            scanned += size - (wanted - got)
+            unread += wanted - got
             position += size
             if on_progress is not None:
-                on_progress(scanned, total)
-            if cut:  # a structure beyond ``limit`` exists
-                if status is not None:
-                    status["truncated"] = True
-                    status["scanned"] = scanned
-                return found
+                on_progress(scanned + unread, total)
     if status is not None:
-        status["scanned"] = scanned
+        _scan_status(status, scanned, unread)
     return found
+
+
+def _scan_status(status: Dict[str, Any], scanned: int, unread: int) -> None:
+    status["scanned"] = scanned
+    if unread:
+        status["unread"] = unread
 
 
 def describe_address(bv: Any, address: int) -> List[str]:

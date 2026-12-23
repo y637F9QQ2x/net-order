@@ -30,6 +30,8 @@ __all__ = (
     "BUILTIN_FIELD_RULES",
     "BUILTIN_TYPE_RULES",
     "FAMILY_FIELDS",
+    "NOT_INADDR_ANY_FIELDS",
+    "NOT_INADDR_ANY_TYPES",
     "STRUCT_ALIASES",
     "ConstantContext",
     "FieldRef",
@@ -39,6 +41,7 @@ __all__ = (
     "builtin_rule_rows",
     "builtin_type_kind",
     "canonical_struct_names",
+    "inaddr_any_applies",
     "member_kind",
     "resolve_kind",
 )
@@ -291,6 +294,15 @@ STRUCT_ALIASES: Mapping[str, str] = MappingProxyType({
 #: Address-family members, shown as ``AF_INET`` inside a wide store.
 FAMILY_FIELDS = frozenset({"sin_family", "sin6_family"})
 
+#: ``ipv4`` fields whose 0 is a netmask or a default-route destination, never ``INADDR_ANY``.
+NOT_INADDR_ANY_FIELDS = frozenset({
+    ("MIB_IPADDRROW", "dwMask"),
+    ("MIB_IPFORWARDROW", "dwForwardDest"),
+    ("MIB_IPFORWARDROW", "dwForwardMask"),
+})
+#: ``ipv4`` typedefs whose 0 is a netmask, never ``INADDR_ANY``.
+NOT_INADDR_ANY_TYPES = frozenset({"IPMask"})
+
 
 def canonical_struct_names(names: Iterable[str]) -> Tuple[str, ...]:
     """``names`` followed by every other spelling of the same structures (no duplicates).
@@ -311,6 +323,21 @@ def canonical_struct_names(names: Iterable[str]) -> Tuple[str, ...]:
             if candidate and candidate not in result:
                 result.append(candidate)
     return tuple(result)
+
+
+def inaddr_any_applies(struct_names: Iterable[str], field_name: Optional[str], type_names: Iterable[str]) -> bool:
+    """Whether an ``ipv4`` value of 0 stored in this field or typed with these names may be named ``INADDR_ANY``.
+
+    Not for a netmask or a route destination (:data:`NOT_INADDR_ANY_FIELDS`,
+    under any spelling of the structure, and :data:`NOT_INADDR_ANY_TYPES`):
+    there 0 means "no bits" or "the default route", not "any local address".
+    """
+    if field_name is not None:
+        check_str(field_name, "field name")
+        for struct in canonical_struct_names(struct_names):
+            if (struct, field_name) in NOT_INADDR_ANY_FIELDS:
+                return False
+    return not any(name in NOT_INADDR_ANY_TYPES for name in check_names(type_names, "type names"))
 
 
 def builtin_field_kind(struct_names: Iterable[str], field_name: str) -> Optional[Kind]:

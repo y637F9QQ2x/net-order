@@ -515,3 +515,12 @@ def test_find_sockaddrs_reports_cancellation_and_failures(env, monkeypatch):
     failed = plugin.cmd_find_sockaddrs(bv)
     assert failed.lines is None and failed.finished
     assert any("scanning for socket addresses failed" in text and "scan exploded" in text for text in logged("error"))
+
+
+def test_find_sockaddrs_reports_unread_bytes(env):
+    bv = bn.BinaryView(bytes.fromhex("0200115c0a000005") * 8, start=0x404000)
+    bv.read_error = RuntimeError("unreadable")
+    task = plugin.cmd_find_sockaddrs(bv)
+    assert task.lines == ["Found at least 0 embedded socket address(es) in 0 byte(s) of readable non-code segments. "
+                          "64 byte(s) could not be read and were not scanned."]
+    assert any("64 byte(s) could not be read" in text for text in logged("warn"))

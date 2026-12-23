@@ -1286,3 +1286,51 @@ def test_scan_view_follows_the_target_byte_order_and_os():
 
     bv = NoPlatform(bsd, start=0x404000)
     assert [item.sockaddr.port for item in adapter.scan_view(bv)] == [443]  # unknown system: every layout
+
+
+def test_scan_view_reports_unread_bytes_as_not_scanned():
+    data = C2 * 4
+    bv = scan_view_with(data)
+    bv.read_error = RuntimeError("unreadable")
+    status = {}
+    progress = []
+    assert adapter.scan_view(bv, status=status, on_progress=lambda done, total: progress.append((done, total))) == []
+    assert status == {"scanned": 0, "unread": 64}
+    assert progress[-1] == (64, 64)
+    assert any("could not read" in text and "not scanned" in text for text in logged("warn"))
+
+
+def test_scan_view_detects_a_short_read():
+    # the segment claims 64 file-backed bytes but the view returns only 32
+    data = C2 * 2
+    bv = scan_view_with(data, [bn.Segment(0x404000, 64)], platform=bn.Platform("linux-x86_64"))
+    status = {}
+    found = adapter.scan_view(bv, status=status)
+    assert [item.address for item in found] == [0x404000, 0x404010]
+    assert status == {"scanned": 32, "unread": 32}
+    assert any("short read" in text and "not scanned" in text for text in logged("warn"))
+    status = {}
+    assert len(adapter.scan_view(bv, chunk=16, status=status)) == 2
+    assert status == {"scanned": 32, "unread": 32}
+
+
+def test_scan_view_counts_only_the_bytes_scanned_before_the_limit():
+    data = (C2 + bytes(4)) * 5
+    bv = scan_view_with(data)
+    status = {}
+    assert len(adapter.scan_view(bv, limit=2, status=status)) == 2
+    assert status == {"truncated": True, "scanned": 40}  # the third structure starts at offset 40
+    status = {}
+    assert adapter.scan_view(bv, limit=0, status=status) == []
+    assert status == {"truncated": True, "scanned": 0}
+
+
+def test_scan_view_scans_overlapping_segments_once():
+    data = bytes(0x30) + C2 + bytes(0x40)
+    bv = scan_view_with(data, [bn.Segment(0x404000, 0x40), bn.Segment(0x404020, 0x60)],
+                        platform=bn.Platform("linux-x86_64"))
+    assert adapter.scan_ranges(bv) == [(0x404000, 0x404080)]
+    status = {}
+    found = adapter.scan_view(bv, chunk=0x18, status=status)
+    assert [item.address for item in found] == [0x404030]
+    assert status == {"scanned": 0x80}
