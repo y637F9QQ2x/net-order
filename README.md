@@ -17,10 +17,16 @@ The rendering is driven by types: structure fields (`sockaddr_in.sin_port`,
 yourself. Only how constants are *displayed* changes; the analysis, the types
 and the bytes stay as they are.
 
-Everything runs locally. The plugin makes no network connections and collects
-no telemetry.
+The plugin makes no network connections and collects no telemetry.
 
-## Background
+## Installation
+
+Clone (or copy) this repository into the Binary Ninja user plugin folder
+(*Plugins > Open Plugin Folder...*) and restart Binary Ninja. It needs Binary
+Ninja build 10601 or newer, whose Python API has constant renderers, and Python
+3.10 or newer. There are no third-party dependencies.
+
+## Related feature requests and tools
 
 This plugin covers part of what two open feature requests for Binary Ninja
 ask for:
@@ -46,7 +52,7 @@ see *Prior art* below.
    cursor...*. Pick the field, typedef or constant and how it is stored
    (*Port*, *IPv4 address*, ...). The function is re-analyzed and shows
    `htons(4444)`.
-3. To unmask a `sockaddr_in` embedded in data, select its first byte and choose
+3. To read a `sockaddr_in` stored in data, select its first byte and choose
    *Plugins > Network Order > Decode network-order data at address*. To find
    such structures without knowing where they are, choose *Plugins > Network
    Order > Find embedded socket addresses*.
@@ -180,7 +186,7 @@ constant (through up to two `zx`/`sx`/low-part casts):
 - call arguments, using the parameter types of the callee's prototype;
 - `return` values, using the function's return type;
 - `switch` cases on a field: `switch (eth->h_proto) { case 0x8: ... }`;
-- and the constant's own type.
+- the constant's own type.
 
 An access that stays inside one member counts as that member (a 4-byte write
 into the middle of `sin6_addr`), but one that starts inside a member and runs
@@ -203,11 +209,11 @@ switched off altogether with the setting `net_order.builtinRules`.
 
 ### Merged stores
 
-Compilers merge `sin_family = AF_INET; sin_port = htons(4444);` into a single
-32-bit store, which High Level IL shows as an access wider than the first
-member (`var_28.__offset(0x0).d = 0x5c110002`). When such an access exactly
-covers two or more members and one of them is a network-order member, the
-constant is shown member by member:
+Optimizing compilers can merge `sin_family = AF_INET; sin_port = htons(4444);`
+into a single 32-bit store, which High Level IL shows as an access wider than
+the first member (`var_28.__offset(0x0).d = 0x5c110002`). When such an access
+exactly covers two or more members and one of them is a network-order member,
+the constant is shown member by member:
 
 ```c
 var_28.__offset(0x0).d = AF_INET | htons(4444) << 16;
@@ -244,7 +250,7 @@ Under *Settings > Network Order Constants*:
 
 | Key | Title | Default | Meaning |
 | --- | --- | --- | --- |
-| `net_order.enabled` | Render network-order constants | `true` | Render network-order constants. |
+| `net_order.enabled` | Render network-order constants | `true` | `false` turns the renderer off (see *Performance*). |
 | `net_order.builtinRules` | Built-in rules | `true` | Use the built-in field and typedef rules. Your marks apply either way. |
 | `net_order.plausibility` | Plausibility filter | `normal` | `normal`, `strict` or `off`, see above. |
 
@@ -338,9 +344,9 @@ Disable it with `net_order.enabled` if a very large function renders slowly.
   for data.
 - Only 2- and 4-byte constants are rendered. A merged 8-byte store (family,
   port and address in one `mov`) keeps its plain value.
-- A merged store is recognized only when High Level IL shows it as a structure
-  field access wider than the member it starts at. Stores through casted
-  pointers (`*(uint32_t*)&var_28 = ...`) are not.
+- Stores through casted pointers (`*(uint32_t*)&var_28 = ...`) are not split
+  into members, because High Level IL does not show them as a structure field
+  access (see *Merged stores*).
 - A field is identified by the name of the structure that directly contains
   it, so a mark on `my_config.port` does not apply to `port` fields of other
   structures nested inside `my_config`.
@@ -452,21 +458,15 @@ raises `core.ParseError` (a `ValueError`) and nothing else. Kinds and
 plausibility levels may be passed as their string values (`"port"`,
 `"strict"`).
 
-## Installation
-
-Clone (or copy) this repository into the Binary Ninja user plugin folder
-(*Plugins > Open Plugin Folder...*) and restart Binary Ninja. It needs Binary
-Ninja build 10601 or newer, whose Python API has constant renderers, and Python
-3.10 or newer. There are no third-party dependencies.
-
 ## Development
 
 The tests run without Binary Ninja: `tests/fake_binaryninja` stands in for the
 API calls the plugin makes, and `tests/conftest.py` puts it on `sys.path`.
-`tests/test_api_conformance.py` keeps that stand-in honest: when a Binary Ninja
-installation is found (or `BN_INSTALL_DIR` points at one), it parses the real
-Python API with `ast` and checks the signatures, property names, enum values
-and exports the plugin relies on; without an installation it is skipped.
+`tests/test_api_conformance.py` checks that stand-in against the real API:
+when a Binary Ninja installation is found (or `BN_INSTALL_DIR` points at one),
+it parses the real Python API with `ast` and checks the signatures, property
+names, enum values and exports the plugin relies on; without an installation it
+is skipped.
 
 | Environment variable | Effect |
 | --- | --- |
@@ -477,7 +477,7 @@ else runs on bundled synthetic inputs.
 
 ```
 python -m pip install pytest "coverage[toml]"
-python -m coverage run -m pytest tests/
+python -m coverage run -m pytest tests/ -v
 python -m coverage report
 ```
 
