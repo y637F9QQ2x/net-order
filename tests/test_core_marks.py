@@ -22,7 +22,7 @@ def test_clean_name():
     assert m.clean_name("unsigned \t short") == "unsigned short"
     assert m.clean_name("ns::conf") == "ns::conf"
     assert m.clean_name("*", allow_wildcard=True) == "*"
-    for bad in ("", "   ", "a\x00b", "a​b", "x" * 257, None, 5):
+    for bad in ("", "   ", "a\x00b", "a\u200bb", "x" * 257, None, 5):
         with pytest.raises(ParseError):
             m.clean_name(bad)
     with pytest.raises(ParseError):

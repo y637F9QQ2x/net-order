@@ -33,7 +33,7 @@ FIELDS = ["sin_port", "sin_addr", "s_addr", "S_addr", "dest", "port", "sin_famil
 TYPES = ["in_port_t", "in_addr_t", "__be16", "__le32", "uint16_t", "my_port_t", "n_long"]
 
 
-def _random_text(rng, alphabet=string.printable + "é中​\x00", limit=40):
+def _random_text(rng, alphabet=string.printable + "\u00e9\u4e2d\u200b\x00", limit=40):
     return "".join(rng.choice(alphabet) for _ in range(rng.randrange(limit)))
 
 

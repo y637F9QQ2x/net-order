@@ -40,7 +40,7 @@ def logged(level):
 
 def test_choice_labels_are_latin1_and_bounded():
     assert plugin._choice_label("field sockaddr_in.sin_port") == "field sockaddr_in.sin_port"
-    assert plugin._choice_label("type 中文_t") == "type ??_t"
+    assert plugin._choice_label("type \u4e2d\u6587_t") == "type ??_t"
     long = plugin._choice_label("x" * 500)
     assert len(long) == 120 and long.endswith("...")
 
