@@ -299,16 +299,16 @@ def render_composite(
 ) -> Optional[Rendering]:
     """Render one wide store that writes several structure members at once.
 
-    Optimizing compilers can merge ``sin_family = AF_INET; sin_port =
-    htons(4444);`` into a single 32-bit store of ``0x5c110002``.  When the
-    members in ``slots`` exactly tile the ``width`` bytes stored at
-    ``store_offset`` (at least two of them) and at least one member has a kind
-    that converts, the value is shown member by member: ``AF_INET |
-    htons(4444) << 16``.  Members with a zero value and no kind are left out;
-    a network member whose value fails the plausibility filter rejects the
-    whole rendering.  With ``symbolic``,
-    an ``ipv4`` member equal to 0 is shown as ``htonl(INADDR_ANY)`` instead
-    of rejecting it (see :func:`render`).
+    Optimizing compilers can merge
+    ``sin_family = AF_INET; sin_port = htons(4444);`` into a single 32-bit
+    store of ``0x5c110002``.  When the members in ``slots`` exactly tile the
+    ``width`` bytes stored at ``store_offset`` (at least two of them) and at
+    least one member has a kind that converts, the value is shown member by
+    member: ``AF_INET | htons(4444) << 16``.  Members with a zero value and no
+    kind are left out; a network member whose value fails the plausibility
+    filter rejects the whole rendering.  With ``symbolic``, an ``ipv4`` member
+    equal to 0 is shown as ``htonl(INADDR_ANY)`` instead of rejecting it (see
+    :func:`render`).
 
     ``slots`` that is not a sequence of :class:`MemberSlot`, a non-int
     ``store_offset`` or an unknown plausibility level raise
