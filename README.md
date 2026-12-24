@@ -462,11 +462,10 @@ plausibility levels may be passed as their string values (`"port"`,
 
 The tests run without Binary Ninja: `tests/fake_binaryninja` stands in for the
 API calls the plugin makes, and `tests/conftest.py` puts it on `sys.path`.
-`tests/test_api_conformance.py` checks that stand-in against the real API:
-when a Binary Ninja installation is found (or `BN_INSTALL_DIR` points at one),
-it parses the real Python API with `ast` and checks the signatures, property
-names, enum values and exports the plugin relies on; without an installation it
-is skipped.
+`tests/test_api_conformance.py` tests that stand-in: when a Binary Ninja
+installation is found (or `BN_INSTALL_DIR` points at one), it parses the real
+Python API with `ast` and checks the signatures, property names, enum values
+and exports the plugin relies on; without an installation it is skipped.
 
 | Environment variable | Effect |
 | --- | --- |
